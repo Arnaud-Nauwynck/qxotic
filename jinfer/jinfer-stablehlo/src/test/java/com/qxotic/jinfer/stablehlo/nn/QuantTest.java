@@ -41,21 +41,57 @@ public class QuantTest {
         float range =
                 switch (f) {
                     case Q8_0 -> 127f;
+                    case Q4_0 -> 8f;
+                    case Q4_1 -> 15f;
+                    case Q5_0 -> 16f;
+                    case Q5_1 -> 31f;
+                    case MXFP4, NVFP4 -> 12f;
                     case Q4_K -> 63f * 15;
                     case Q5_K -> 63f * 31;
                     case Q6_K -> 127f * 32;
+                    case Q2_0, PQ2_0, TQ2_0 -> 2f;
                     default -> 1f;
                 };
         byte[] q = new byte[Math.toIntExact(blocks * f.blockBytes())];
         r.nextBytes(q);
         int[] halves =
                 switch (f) {
-                    case Q8_0 -> new int[] {0};
+                    case Q8_0, Q4_0, Q5_0, Q1_0, Q2_0, PQ2_0 -> new int[] {0};
+                    case PTQ1_0 -> new int[] {26};
+                    case TQ1_0 -> new int[] {52};
+                    case TQ2_0 -> new int[] {64};
+                    case Q4_1, Q5_1 -> new int[] {0, 2};
                     case Q4_K, Q5_K -> new int[] {0, 2};
                     case Q6_K -> new int[] {208};
                     default -> new int[0];
                 };
         for (long blk = 0; blk < blocks; blk++) {
+            int p0 = Math.toIntExact(blk * f.blockBytes());
+            if (f == Quant.Format.MXFP4 && !Float.isNaN(magnitude)) {
+                // E8M0: scale 2^(e − 128)
+                int e = 128 + Math.getExponent(magnitude / range) - r.nextInt(2);
+                q[p0] = (byte) Math.clamp(e, 0, 254);
+            }
+            if (f == Quant.Format.NVFP4) {
+                for (int sub = 0; sub < 4; sub++) {
+                    // UE4M3 normal (1 + m/8)·2^(e − 8); random: any e in 1..14
+                    int e =
+                            Float.isNaN(magnitude)
+                                    ? 1 + r.nextInt(14)
+                                    : Math.clamp(
+                                            8 + Math.getExponent(magnitude / range) - r.nextInt(2),
+                                            1,
+                                            14);
+                    q[p0 + sub] = (byte) (e << 3 | r.nextInt(8) | (r.nextInt(8) == 0 ? 0x80 : 0));
+                }
+                if (Float.isNaN(magnitude)) { // also the special codes: zero, subnormal, 0x7F
+                    q[p0] =
+                            (byte)
+                                    (blk % 4 == 0
+                                            ? 0
+                                            : blk % 4 == 1 ? 0x7F : blk % 4 == 2 ? 5 : 0xFF);
+                }
+            }
             for (int at : halves) {
                 float scale =
                         Float.isNaN(magnitude)
@@ -75,18 +111,16 @@ public class QuantTest {
 
     public static DataType dataType(Quant.Format f) {
         return switch (f) {
-            case Q8_0 -> DataType.Q8_0;
-            case Q4_K -> DataType.Q4_K;
-            case Q5_K -> DataType.Q5_K;
-            case Q6_K -> DataType.Q6_K;
-            default -> throw new IllegalArgumentException(f.name());
+            case F32, F16, BF16 -> throw new IllegalArgumentException(f.name());
+            default -> f.dataType();
         };
     }
 
     @ParameterizedTest
     @EnumSource(
             value = Quant.Format.class,
-            names = {"Q8_0", "Q4_K", "Q5_K", "Q6_K"})
+            names = {"F32", "F16", "BF16"},
+            mode = EnumSource.Mode.EXCLUDE)
     void dequantIsBitExact(Quant.Format f) {
         long[] logical = {2, 3, 2L * f.elementsPerBlock()};
         long n = logical[0] * logical[1] * logical[2];
@@ -129,7 +163,8 @@ public class QuantTest {
     @ParameterizedTest
     @EnumSource(
             value = Quant.Format.class,
-            names = {"Q8_0", "Q4_K", "Q5_K", "Q6_K"})
+            names = {"F32", "F16", "BF16"},
+            mode = EnumSource.Mode.EXCLUDE)
     void storageKeepsTheGgufBytes(Quant.Format f) {
         TensorType t = Quant.storage(f, 5, 4L * f.elementsPerBlock());
         assertArrayEquals(new long[] {5, 4, f.blockBytes()}, t.dims());

@@ -79,6 +79,10 @@ public final class HostData {
             for (int i = 0; i < n; i++) {
                 out[i] = Float.intBitsToFloat(data.getAtIndex(JAVA_SHORT_UNALIGNED, i) << 16);
             }
+        } else if (t.equals(com.qxotic.jota.stablehlo.type.IntegerType.I32)) {
+            for (int i = 0; i < n; i++) {
+                out[i] = data.getAtIndex(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, i);
+            }
         } else {
             throw new UnsupportedOperationException("float data as " + t.mlir());
         }

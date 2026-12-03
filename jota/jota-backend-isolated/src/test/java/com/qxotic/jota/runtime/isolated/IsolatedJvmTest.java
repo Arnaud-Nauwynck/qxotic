@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
@@ -117,6 +118,27 @@ class IsolatedJvmTest {
         for (int i = 0; i < items.size(); i++) {
             assertEquals(i, items.get(i));
         }
+    }
+
+    @Test
+    void requestCancelStopsTheCallAndStillGetsItsAnswer() throws Exception {
+        List<Integer> items = new CopyOnWriteArrayList<>();
+        CountDownLatch first = new CountDownLatch(1);
+        IsolatedJvm.Call call =
+                shared.start(
+                        "system",
+                        "stream",
+                        Wire.writer().i32(100_000).i64(5).toByteArray(),
+                        item -> {
+                            items.add(Wire.reader(item).i32());
+                            first.countDown();
+                        });
+        assertTrue(first.await(10, TimeUnit.SECONDS));
+        assertTrue(shared.requestCancel(call.id()));
+        int emitted = Wire.reader(call.result().get(10, TimeUnit.SECONDS)).i32();
+        assertTrue(emitted < 100_000, "emitted " + emitted);
+        assertEquals(emitted, items.size());
+        assertFalse(shared.requestCancel(call.id()), "no longer pending");
     }
 
     @Test

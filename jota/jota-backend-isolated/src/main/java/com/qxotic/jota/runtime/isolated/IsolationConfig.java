@@ -15,7 +15,8 @@ import java.util.Objects;
  * <p>Defaults: the parent's own {@code java} and classpath, {@code
  * --enable-native-access=ALL-UNNAMED}, one worker thread in the child, 30 s to start, no call
  * timeout (a timed-out call is only cancelled), no heartbeat, frames up to 256 MiB, child output to
- * files in its work directory.
+ * files in its work directory, the child running in the parent's working directory (so relative
+ * paths in forwarded settings and {@code ./config/jota.properties} mean the same in both).
  */
 public record IsolationConfig(
         Path javaExecutable,
@@ -32,7 +33,10 @@ public record IsolationConfig(
         int maxFrameBytes,
         int serverThreads,
         boolean inheritOutput,
-        Path workDirectory) {
+        Path workDirectory,
+        Path childDirectory,
+        Path logDirectory,
+        int maxLogFiles) {
 
     public IsolationConfig {
         Objects.requireNonNull(javaExecutable, "javaExecutable");
@@ -60,6 +64,9 @@ public record IsolationConfig(
         }
         if (serverThreads < 1) {
             throw new IllegalArgumentException("serverThreads < 1: " + serverThreads);
+        }
+        if (maxLogFiles < 1) {
+            throw new IllegalArgumentException("maxLogFiles < 1: " + maxLogFiles);
         }
     }
 
@@ -100,6 +107,9 @@ public record IsolationConfig(
         b.serverThreads = serverThreads;
         b.inheritOutput = inheritOutput;
         b.workDirectory = workDirectory;
+        b.childDirectory = childDirectory;
+        b.logDirectory = logDirectory;
+        b.maxLogFiles = maxLogFiles;
         return b;
     }
 
@@ -135,6 +145,9 @@ public record IsolationConfig(
         private int serverThreads = 1;
         private boolean inheritOutput = false;
         private Path workDirectory = null;
+        private Path childDirectory = null;
+        private Path logDirectory = null;
+        private int maxLogFiles = 10;
 
         private Builder() {}
 
@@ -230,6 +243,31 @@ public record IsolationConfig(
             return this;
         }
 
+        /**
+         * The child's working directory; {@code null} (default): the parent's, so relative paths
+         * passed on to the child and {@code ./config/jota.properties} resolve the same way.
+         */
+        public Builder childDirectory(Path dir) {
+            this.childDirectory = dir;
+            return this;
+        }
+
+        /**
+         * Where the child's output and fatal error logs go, one {@code child-<start time>.out} /
+         * {@code .err} pair per start, so a restart does not overwrite the logs of the crash;
+         * {@code null} (default): {@code child.out} / {@code child.err} in the work directory.
+         */
+        public Builder logDirectory(Path dir) {
+            this.logDirectory = dir;
+            return this;
+        }
+
+        /** Starts whose logs are kept in the {@link #logDirectory}, oldest deleted first. */
+        public Builder maxLogFiles(int starts) {
+            this.maxLogFiles = starts;
+            return this;
+        }
+
         public IsolationConfig build() {
             return new IsolationConfig(
                     javaExecutable,
@@ -246,7 +284,10 @@ public record IsolationConfig(
                     maxFrameBytes,
                     serverThreads,
                     inheritOutput,
-                    workDirectory);
+                    workDirectory,
+                    childDirectory,
+                    logDirectory,
+                    maxLogFiles);
         }
     }
 

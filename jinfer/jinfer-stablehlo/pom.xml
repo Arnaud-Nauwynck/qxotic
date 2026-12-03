@@ -48,6 +48,11 @@
       <artifactId>jinfer-kernels</artifactId>
     </dependency>
     <dependency>
+      <!-- serve/HloModelProvider: ModelProvider, LoadedModel -->
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-chat</artifactId>
+    </dependency>
+    <dependency>
       <groupId>com.qxotic</groupId>
       <artifactId>jinfer-qwen35</artifactId>
     </dependency>
@@ -61,7 +66,41 @@
     </dependency>
     <dependency>
       <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-laguna</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-gptoss</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-maple</artifactId>
+      <!-- built only with -Pmaple in the jinfer reactor: not in jinfer-parent's dependencyManagement -->
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
       <artifactId>jinfer-mellum</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-lfm2</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-lfm3</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-nemotronh</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-bailingmoe3</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-gemma4</artifactId>
     </dependency>
     <!-- Binary backends: only their public pjrt / compiler / runtime classes are used. Natives are
          configured as for jota (jota.xla.plugin, jota.iree.compiler.lib); the runners' tests skip

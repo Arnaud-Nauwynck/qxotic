@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "mermaid-validator": {
+      "command": "node",
+      "args": [
+        "/mnt/a_4t/homeData/arnaud/arnaud/downloadTools/llm/mcp/mcp-mermaid-validator/dist/main.js"
+      ],
+      "env": {
+        "MERMAID_PUPPETEER_CONFIG": "/home/arnaud/.config/mermaid-puppeteer.json"
+      }
+    }
+  }
+}

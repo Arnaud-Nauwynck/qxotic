@@ -15,11 +15,21 @@ import com.qxotic.jota.stablehlo.text.MlirPrinter;
 import com.qxotic.jota.stablehlo.type.ElementType;
 import com.qxotic.jota.stablehlo.type.FloatType;
 import com.qxotic.jota.stablehlo.type.IntegerType;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Runs an exported model with IREE ({@code jota-backend-iree}'s public compiler and runtime
@@ -42,15 +52,22 @@ public final class IreeHloRunner extends HloRunner {
     private final Arena weightArena = Arena.ofShared();
     private final HostTensor[] weights;
     private List<HostTensor> state = new ArrayList<>();
+    private final Map<String, Object> description = new LinkedHashMap<>();
 
     /** Compiles {@code model} with the flags of {@code config} and loads it on its driver. */
     public IreeHloRunner(ExportedModel model, IreeConfig config) {
+        this(model, config, null);
+    }
+
+    /**
+     * As above, keeping compiled modules in {@code cacheDir} (null: none), named after the SHA-256
+     * of the compiler's revision, its flags and the program text: a module compiled before is read
+     * instead of compiled.
+     */
+    public IreeHloRunner(ExportedModel model, IreeConfig config, Path cacheDir) {
         super(model);
-        this.vmfb =
-                IreeCompiler.fromConfig(config)
-                        .compile(
-                                MlirPrinter.print(model.program()).getBytes(StandardCharsets.UTF_8))
-                        .vmfb();
+        IreeCompiler compiler = IreeCompiler.fromConfig(config);
+        this.vmfb = compile(model, compiler, cacheDir);
         IreeRuntimeLibrary lib =
                 IreeRuntimeLibrary.open(
                         config.runtimeLibrary()
@@ -61,10 +78,69 @@ public final class IreeHloRunner extends HloRunner {
                                                                 + IreeConfig
                                                                         .runtimeInstallHint())));
         this.device = IreeDevice.create(lib, config.driver());
+        description.put("compiler", String.valueOf(compiler.library().path()));
+        description.put("compiler_revision", compiler.library().revision());
+        description.put("compiler_flags", String.join(" ", compiler.flags()));
+        description.put("runtime", String.valueOf(lib.path()));
+        description.put("driver", device.uri());
+        // local-task sizes its worker pool from the CPU topology; under taskset this is the N the
+        // JVM (and jam -t) sees, recorded so the cell says which CPUs the runtime could use
+        description.put("available_processors", Runtime.getRuntime().availableProcessors());
         this.module = device.load(vmfb);
         this.prefix = model.program().name().orElse("module") + ".";
         this.weights = new HostTensor[manifest.weights().size()];
-        resetState();
+        start();
+    }
+
+    /** The compiler (path, revision, flags), the runtime library and the HAL driver. */
+    @Override
+    public Map<String, Object> describe() {
+        return java.util.Collections.unmodifiableMap(description);
+    }
+
+    private static byte[] compile(ExportedModel model, IreeCompiler compiler, Path cacheDir) {
+        byte[] source = MlirPrinter.print(model.program()).getBytes(StandardCharsets.UTF_8);
+        if (cacheDir == null) {
+            return compiler.compile(source).vmfb();
+        }
+        Path file = cacheDir.resolve(cacheKey(compiler, source) + ".vmfb");
+        try {
+            if (Files.isRegularFile(file)) {
+                return Files.readAllBytes(file);
+            }
+            byte[] vmfb = compiler.compile(source).vmfb();
+            Files.createDirectories(cacheDir);
+            Path tmp = Files.createTempFile(cacheDir, "module", ".tmp");
+            try {
+                Files.write(tmp, vmfb);
+                Files.move(
+                        tmp,
+                        file,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+            return vmfb;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static String cacheKey(IreeCompiler compiler, byte[] source) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(compiler.library().revision().getBytes(StandardCharsets.UTF_8));
+            for (String flag : compiler.flags()) {
+                md.update((byte) 0);
+                md.update(flag.getBytes(StandardCharsets.UTF_8));
+            }
+            md.update((byte) 1);
+            md.update(source);
+            return HexFormat.of().formatHex(md.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** The compiled module. */
@@ -111,7 +187,25 @@ public final class IreeHloRunner extends HloRunner {
     }
 
     @Override
-    protected float[] invoke(EntryPoint entry, int[] tokens, int pos, int count) {
+    protected Object detachState() {
+        List<HostTensor> s = state;
+        state = new ArrayList<>();
+        return s;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    protected void attachState(Object s) {
+        state = (List<HostTensor>) s;
+    }
+
+    @Override
+    protected void releaseState(Object s) {
+        // heap / auto arenas: garbage collected
+    }
+
+    @Override
+    protected MemorySegment invoke(EntryPoint entry, List<HostArgument> inputs, Arena arena) {
         List<HostTensor> args = new ArrayList<>();
         for (int i = 0; i < weights.length; i++) {
             if (weights[i] == null) {
@@ -121,27 +215,18 @@ public final class IreeHloRunner extends HloRunner {
             args.add(weights[i]);
         }
         args.addAll(state);
-        try (Arena arena = Arena.ofConfined()) {
-            args.add(
-                    new HostTensor(
-                            IreeElementType.SINT_32,
-                            new long[] {tokens.length},
-                            HostData.fromInts(arena, tokens)));
-            args.add(
-                    new HostTensor(
-                            IreeElementType.SINT_32,
-                            new long[0],
-                            HostData.fromInts(arena, new int[] {pos})));
-            if (entry.padded()) {
+        {
+            for (HostArgument a : inputs) {
                 args.add(
                         new HostTensor(
-                                IreeElementType.SINT_32,
-                                new long[0],
-                                HostData.fromInts(arena, new int[] {count})));
+                                elementType(a.type().elementType()), a.type().dims(), a.data()));
             }
             List<HostTensor> out = module.call(prefix + entry.function(), args);
             state = new ArrayList<>(out.subList(1, out.size()));
-            return HostData.toFloats(FloatType.F32, out.get(0).data());
+            MemorySegment first = out.get(0).data();
+            return arena.allocate(Math.max(1, first.byteSize()), 64)
+                    .asSlice(0, first.byteSize())
+                    .copyFrom(first);
         }
     }
 
@@ -177,7 +262,7 @@ public final class IreeHloRunner extends HloRunner {
     }
 
     @Override
-    public void close() {
+    protected void closeBackend() {
         module.close();
         device.close();
         weightArena.close();

@@ -17,9 +17,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
@@ -53,6 +57,13 @@ import java.util.stream.Stream;
 public final class IsolatedJvm implements AutoCloseable {
 
     private static final String SOCKET_NAME = "s.sock";
+
+    /**
+     * Longest socket path used: {@code sun_path} holds 104 bytes on macOS / BSD and 108 on Linux
+     * and Windows, terminating NUL included; a margin is kept.
+     */
+    static final int MAX_SOCKET_PATH_BYTES = 100;
+
     private static final int STDERR_TAIL_BYTES = 8192;
 
     private final IsolationConfig config;
@@ -77,14 +88,27 @@ public final class IsolatedJvm implements AutoCloseable {
 
     private record Pending(CompletableFuture<byte[]> future, Consumer<byte[]> onItem) {}
 
+    /**
+     * Where one start of the child writes: its output files (null when inherited) and the directory
+     * of its fatal error log.
+     */
+    private record ChildLogs(Path stdout, Path stderr, Path errorDirectory) {}
+
+    private static final DateTimeFormatter LOG_STAMP =
+            DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS").withZone(ZoneId.systemDefault());
+
+    private final ChildLogs logs;
+
     private IsolatedJvm(
             IsolationConfig config,
             Path workDir,
             boolean ownsWorkDir,
+            ChildLogs logs,
             Process process,
             SocketChannel channel) {
         this.config = config;
         this.workDir = workDir;
+        this.logs = logs;
         this.ownsWorkDir = ownsWorkDir;
         this.process = process;
         this.channel = channel;
@@ -114,7 +138,28 @@ public final class IsolatedJvm implements AutoCloseable {
         } catch (IOException e) {
             throw new IsolatedException("Cannot create the work directory", e);
         }
+        ChildLogs logs;
+        try {
+            logs = childLogs(config, workDir);
+        } catch (IOException e) {
+            throw new IsolatedException("Cannot create the log directory", e);
+        }
         Path socketPath = workDir.resolve(SOCKET_NAME);
+        // a long work directory (macOS temp dirs, deep configured paths) cannot hold the socket
+        Path socketDir = null;
+        if (!fitsSocketPath(socketPath)) {
+            try {
+                socketDir = createShortSocketDir();
+            } catch (IOException e) {
+                throw new IsolatedException("Cannot create a directory for the socket", e);
+            }
+            socketPath = socketDir.resolve(SOCKET_NAME);
+            if (!fitsSocketPath(socketPath)) {
+                deleteRecursively(socketDir);
+                throw new IsolatedException(
+                        "No directory short enough for a Unix domain socket: " + socketPath);
+            }
+        }
         String token = newToken();
         Process process = null;
         try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
@@ -122,24 +167,32 @@ public final class IsolatedJvm implements AutoCloseable {
             server.bind(UnixDomainSocketAddress.of(socketPath));
 
             List<String> command = new ArrayList<>(config.command());
-            command.add(command.size() - 1, "-XX:ErrorFile=" + workDir.resolve("hs_err_pid%p.log"));
+            command.add(
+                    command.size() - 1,
+                    "-XX:ErrorFile=" + logs.errorDirectory().resolve("hs_err_pid%p.log"));
             command.add(socketPath.toString());
-            ProcessBuilder pb = new ProcessBuilder(command).directory(workDir.toFile());
+            ProcessBuilder pb = new ProcessBuilder(command);
+            if (config.childDirectory() != null) {
+                pb.directory(config.childDirectory().toFile());
+            }
             pb.environment().putAll(config.environment());
             pb.environment().put(IsolatedServerMain.TOKEN_ENV, token);
             if (config.inheritOutput()) {
                 pb.inheritIO();
             } else {
                 pb.redirectInput(ProcessBuilder.Redirect.PIPE);
-                pb.redirectOutput(workDir.resolve("child.out").toFile());
-                pb.redirectError(workDir.resolve("child.err").toFile());
+                pb.redirectOutput(logs.stdout().toFile());
+                pb.redirectError(logs.stderr().toFile());
             }
             process = pb.start();
             process.getOutputStream().close(); // the child reads nothing from stdin
 
-            SocketChannel channel = accept(server, process, config.startupTimeout());
+            if (config.logDirectory() != null) {
+                rotateLogs(config.logDirectory(), config.maxLogFiles());
+            }
+            SocketChannel channel = accept(server, process, config.startupTimeout(), logs);
             Files.deleteIfExists(socketPath); // connected: nobody else may connect
-            IsolatedJvm jvm = new IsolatedJvm(config, workDir, ownsWorkDir, process, channel);
+            IsolatedJvm jvm = new IsolatedJvm(config, workDir, ownsWorkDir, logs, process, channel);
             jvm.handshake(token, config.startupTimeout());
             jvm.startHeartbeat();
             return jvm;
@@ -153,11 +206,39 @@ public final class IsolatedJvm implements AutoCloseable {
                 process.destroyForcibly();
             }
             throw e;
+        } finally {
+            if (socketDir != null) {
+                deleteRecursively(socketDir); // connected or failed: the socket is not needed
+            }
         }
     }
 
+    /** Whether {@code socketPath} fits in a Unix domain socket address on every platform. */
+    static boolean fitsSocketPath(Path socketPath) {
+        return socketPath.toAbsolutePath().toString().getBytes(StandardCharsets.UTF_8).length
+                <= MAX_SOCKET_PATH_BYTES;
+    }
+
+    /** A private directory with a short path, {@code /tmp/jota...} where possible. */
+    private static Path createShortSocketDir() throws IOException {
+        Path tmp = Path.of("/tmp");
+        Path base =
+                !IsolationConfig.isWindows() && Files.isDirectory(tmp) && Files.isWritable(tmp)
+                        ? tmp
+                        : Path.of(System.getProperty("java.io.tmpdir"));
+        if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            return Files.createTempDirectory(
+                    base,
+                    "jota",
+                    PosixFilePermissions.asFileAttribute(
+                            PosixFilePermissions.fromString("rwx------")));
+        }
+        return Files.createTempDirectory(base, "jota");
+    }
+
     private static SocketChannel accept(
-            ServerSocketChannel server, Process process, Duration timeout) throws IOException {
+            ServerSocketChannel server, Process process, Duration timeout, ChildLogs logs)
+            throws IOException {
         CompletableFuture<SocketChannel> accepted = new CompletableFuture<>();
         Thread acceptor =
                 Thread.ofPlatform()
@@ -196,9 +277,11 @@ public final class IsolatedJvm implements AutoCloseable {
                     new CrashReport(
                             process.pid(),
                             process.exitValue(),
-                            null,
-                            Optional.empty(),
-                            "exited before connecting"));
+                            stderrTail(logs.stderr()),
+                            hsErr(logs, process.pid()),
+                            "exited before connecting",
+                            Optional.ofNullable(logs.stdout()),
+                            Optional.ofNullable(logs.stderr())));
         }
         return accepted.join();
     }
@@ -285,9 +368,39 @@ public final class IsolatedJvm implements AutoCloseable {
      */
     public CompletableFuture<byte[]> callStreaming(
             String service, String method, byte[] payload, Consumer<byte[]> onItem) {
+        return start(service, method, payload, onItem).result();
+    }
+
+    /**
+     * A started call: its id (for {@link #requestCancel}) and its result, as {@link #callStreaming}
+     * returns it.
+     */
+    public record Call(long id, CompletableFuture<byte[]> result) {}
+
+    /** As {@link #callStreaming}, also giving the call's id. */
+    public Call start(String service, String method, byte[] payload, Consumer<byte[]> onItem) {
         Objects.requireNonNull(service, "service");
         Objects.requireNonNull(method, "method");
         long callId = nextCallId.getAndIncrement();
+        return new Call(callId, startCall(callId, service, method, payload, onItem));
+    }
+
+    /**
+     * Asks the child to stop call {@code callId} (its {@code CallContext.isCancelled()} turns true)
+     * while still waiting for its answer: the service decides what a cancelled call returns, e.g. a
+     * partial result. Cancelling the future instead gives up on the answer. Returns false if the
+     * call is no longer pending.
+     */
+    public boolean requestCancel(long callId) {
+        if (callId <= 0 || !pending.containsKey(callId)) {
+            return false;
+        }
+        outbox.add(Frame.of(FrameType.CANCEL, callId));
+        return true;
+    }
+
+    private CompletableFuture<byte[]> startCall(
+            long callId, String service, String method, byte[] payload, Consumer<byte[]> onItem) {
         CompletableFuture<byte[]> future = new CompletableFuture<>();
         IsolatedException dead = death.get();
         if (dead != null) {
@@ -416,7 +529,8 @@ public final class IsolatedJvm implements AutoCloseable {
         }
         die(new IsolatedException("The isolated JVM (pid " + pid() + ") was closed"));
         terminated.join();
-        if (ownsWorkDir && findHsErr().isEmpty()) {
+        // the work directory holds the logs unless a log directory is configured
+        if (ownsWorkDir && (config.logDirectory() != null || findHsErr().isEmpty())) {
             deleteRecursively(workDir);
         }
     }
@@ -548,21 +662,101 @@ public final class IsolatedJvm implements AutoCloseable {
         } catch (IOException e) {
             // ignore
         }
+        if (ownsWorkDir && config.logDirectory() != null) {
+            deleteRecursively(workDir); // only the socket: the logs are elsewhere
+        }
         terminated.complete(cause);
     }
 
     private CrashReport report(int exitCode, String reason) {
-        return new CrashReport(pid(), exitCode, stderrTail(), findHsErr(), reason);
+        return new CrashReport(
+                pid(),
+                exitCode,
+                stderrTail(logs.stderr()),
+                findHsErr(),
+                reason,
+                Optional.ofNullable(logs.stdout()),
+                Optional.ofNullable(logs.stderr()));
     }
 
     private Optional<Path> findHsErr() {
-        Path hsErr = workDir.resolve("hs_err_pid" + pid() + ".log");
+        return hsErr(logs, pid());
+    }
+
+    private static Optional<Path> hsErr(ChildLogs logs, long pid) {
+        Path hsErr = logs.errorDirectory().resolve("hs_err_pid" + pid + ".log");
         return Files.exists(hsErr) ? Optional.of(hsErr) : Optional.empty();
     }
 
-    private String stderrTail() {
-        Path err = workDir.resolve("child.err");
-        if (!Files.exists(err)) {
+    /** The child's output files for this start: per start in the log directory, if any. */
+    private static ChildLogs childLogs(IsolationConfig config, Path workDir) throws IOException {
+        Path dir = config.logDirectory();
+        if (dir == null) {
+            return config.inheritOutput()
+                    ? new ChildLogs(null, null, workDir)
+                    : new ChildLogs(
+                            workDir.resolve("child.out"), workDir.resolve("child.err"), workDir);
+        }
+        Files.createDirectories(dir);
+        if (config.inheritOutput()) {
+            return new ChildLogs(null, null, dir);
+        }
+        String stem = "child-" + LOG_STAMP.format(Instant.now());
+        Path out = dir.resolve(stem + ".out");
+        for (int i = 1; Files.exists(out); i++) {
+            out = dir.resolve(stem + "-" + i + ".out");
+        }
+        String name = out.getFileName().toString();
+        Path err = dir.resolve(name.substring(0, name.length() - 4) + ".err");
+        Files.createFile(out);
+        return new ChildLogs(out, err, dir);
+    }
+
+    /**
+     * Keeps the logs of the newest {@code max} starts ({@code child-*.out} / {@code .err}, named by
+     * start time, so they sort by name) and the newest {@code max} fatal error logs.
+     */
+    static void rotateLogs(Path dir, int max) {
+        try (Stream<Path> files = Files.list(dir)) {
+            List<Path> all = files.toList();
+            List<String> stems =
+                    all.stream()
+                            .map(p -> p.getFileName().toString())
+                            .filter(n -> n.startsWith("child-") && n.endsWith(".out"))
+                            .map(n -> n.substring(0, n.length() - 4))
+                            .sorted(Comparator.reverseOrder())
+                            .toList();
+            for (String stem : stems.subList(Math.min(max, stems.size()), stems.size())) {
+                Files.deleteIfExists(dir.resolve(stem + ".out"));
+                Files.deleteIfExists(dir.resolve(stem + ".err"));
+            }
+            List<Path> fatal =
+                    all.stream()
+                            .filter(
+                                    p -> {
+                                        String n = p.getFileName().toString();
+                                        return n.startsWith("hs_err_pid") && n.endsWith(".log");
+                                    })
+                            .sorted(Comparator.comparing(IsolatedJvm::modified).reversed())
+                            .toList();
+            for (Path p : fatal.subList(Math.min(max, fatal.size()), fatal.size())) {
+                Files.deleteIfExists(p);
+            }
+        } catch (IOException | UncheckedIOException e) {
+            // best effort: logs are diagnostics
+        }
+    }
+
+    private static FileTime modified(Path p) {
+        try {
+            return Files.getLastModifiedTime(p);
+        } catch (IOException e) {
+            return FileTime.fromMillis(0);
+        }
+    }
+
+    private static String stderrTail(Path err) {
+        if (err == null || !Files.exists(err)) {
             return null;
         }
         try (RandomAccessFile f = new RandomAccessFile(err.toFile(), "r")) {

@@ -19,6 +19,7 @@ import com.qxotic.jinfer.stablehlo.runtime.InterpreterHloRunner;
 import com.qxotic.jinfer.stablehlo.runtime.IreeHloRunner;
 import com.qxotic.jinfer.stablehlo.runtime.XlaHloRunner;
 import com.qxotic.jinfer.stablehlo.testing.Hlo;
+import com.qxotic.jinfer.stablehlo.testing.LlmParity;
 import com.qxotic.jinfer.stablehlo.testing.RandomWeights;
 import com.qxotic.jota.Shape;
 import com.qxotic.jota.memory.MemoryAllocator;
@@ -182,20 +183,7 @@ class MellumHloParityTest {
                             Hlo.maxAbsErr(expected, actual));
                     assertClose(expected, actual, 5e-4, 1e-3);
                 }
-                for (int l = 0; l < c.numberOfLayers(); l++) {
-                    if (!c.isSwa()[l]) {
-                        assertClose(
-                                Hlo.f16ToFloats(state.keyCache[l]),
-                                runner.state().get(2 * l),
-                                2e-3,
-                                2e-3);
-                        assertClose(
-                                Hlo.f16ToFloats(state.valueCache[l]),
-                                runner.state().get(2 * l + 1),
-                                2e-3,
-                                2e-3);
-                    }
-                }
+                LlmParity.compareKvCaches(state.keyCache, state.valueCache, runner, false);
             }
         }
     }

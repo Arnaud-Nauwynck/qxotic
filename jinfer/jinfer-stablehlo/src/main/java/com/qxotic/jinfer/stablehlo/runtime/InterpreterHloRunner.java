@@ -8,7 +8,6 @@ import com.qxotic.jinfer.stablehlo.program.ProgramManifest.Slot;
 import com.qxotic.jota.stablehlo.attr.DenseElementsAttr;
 import com.qxotic.jota.stablehlo.interpret.Interpreter;
 import com.qxotic.jota.stablehlo.interpret.Tensor;
-import com.qxotic.jota.stablehlo.type.IntegerType;
 import com.qxotic.jota.stablehlo.type.TensorType;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
@@ -27,7 +26,7 @@ public final class InterpreterHloRunner extends HloRunner {
     public InterpreterHloRunner(ExportedModel model) {
         super(model);
         this.weights = new Object[manifest.weights().size()];
-        resetState();
+        start();
     }
 
     private static Tensor tensor(TensorType type, byte[] bytes) {
@@ -48,30 +47,34 @@ public final class InterpreterHloRunner extends HloRunner {
         state = zeros;
     }
 
-    private static Tensor i32(int[] values, long... dims) {
-        byte[] b = new byte[values.length * 4];
-        for (int i = 0; i < values.length; i++) {
-            int v = values[i];
-            b[4 * i] = (byte) v;
-            b[4 * i + 1] = (byte) (v >>> 8);
-            b[4 * i + 2] = (byte) (v >>> 16);
-            b[4 * i + 3] = (byte) (v >>> 24);
-        }
-        return tensor(TensorType.of(IntegerType.I32, dims), b);
+    @Override
+    protected Object detachState() {
+        List<Object> s = state;
+        state = new ArrayList<>();
+        return s;
     }
 
     @Override
-    protected float[] invoke(EntryPoint entry, int[] tokens, int pos, int count) {
+    @SuppressWarnings("unchecked")
+    protected void attachState(Object s) {
+        state = (List<Object>) s;
+    }
+
+    @Override
+    protected void releaseState(Object s) {
+        // heap / auto arenas: garbage collected
+    }
+
+    @Override
+    protected MemorySegment invoke(EntryPoint entry, List<HostArgument> inputs, Arena arena) {
         List<Object> args = new ArrayList<>(List.of(weights));
         args.addAll(state);
-        args.add(i32(tokens, tokens.length));
-        args.add(i32(new int[] {pos}));
-        if (entry.padded()) {
-            args.add(i32(new int[] {count}));
+        for (HostArgument a : inputs) {
+            args.add(tensor(a.type(), a.data().toArray(JAVA_BYTE)));
         }
         List<Object> out = Interpreter.run(model.program(), entry.function(), args);
         state = new ArrayList<>(out.subList(1, out.size()));
-        return floats(out.get(0));
+        return bytes(out.get(0), arena);
     }
 
     private static float[] floats(Object tensor) {
@@ -85,7 +88,11 @@ public final class InterpreterHloRunner extends HloRunner {
 
     @Override
     protected MemorySegment stateBytes(int index, Arena arena) {
-        DenseElementsAttr d = ((Tensor) state.get(index)).toDense();
+        return bytes(state.get(index), arena);
+    }
+
+    private static MemorySegment bytes(Object tensor, Arena arena) {
+        DenseElementsAttr d = ((Tensor) tensor).toDense();
         byte[] bytes = d.rawData();
         if (d.isSplat()) {
             int n = Math.toIntExact(d.numElements()), w = bytes.length;
@@ -111,5 +118,5 @@ public final class InterpreterHloRunner extends HloRunner {
     }
 
     @Override
-    public void close() {}
+    protected void closeBackend() {}
 }

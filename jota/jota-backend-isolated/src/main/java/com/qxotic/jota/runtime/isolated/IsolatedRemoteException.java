@@ -15,6 +15,27 @@ public final class IsolatedRemoteException extends IsolatedException {
         this.remoteClass = remoteClass;
         this.remoteMessage = remoteMessage;
         this.remoteStackTrace = remoteStack;
+        if (remoteStack != null && !remoteStack.isBlank()) {
+            initCause(new RemoteStackTrace(remoteStack));
+        }
+    }
+
+    /**
+     * Carries the child's stack trace text as the cause, so logs and test reports print it after
+     * the local trace. Has no stack of its own.
+     */
+    private static final class RemoteStackTrace extends RuntimeException {
+        private final String text;
+
+        RemoteStackTrace(String text) {
+            super(null, null, false, false);
+            this.text = text;
+        }
+
+        @Override
+        public String toString() {
+            return "remote stack trace (in the isolated JVM): " + text.stripTrailing();
+        }
     }
 
     public String remoteClass() {

@@ -38,6 +38,9 @@ public final class IsolatedServerMain {
     public static final String THREADS_PROPERTY = "jota.isolated.serverThreads";
     public static final String MAX_FRAME_PROPERTY = "jota.isolated.maxFrameBytes";
 
+    /** Set to {@code true} in the child, so code can tell it runs there (no nested isolation). */
+    public static final String CHILD_PROPERTY = "jota.isolated.child";
+
     private final SocketChannel channel;
     private final FrameIO io;
     private final Map<String, IsolatedService> services;
@@ -95,6 +98,7 @@ public final class IsolatedServerMain {
             System.err.println(TOKEN_ENV + " not set");
             System.exit(2);
         }
+        System.setProperty(CHILD_PROPERTY, "true");
         watchParent();
         int threads = Integer.getInteger(THREADS_PROPERTY, 1);
         FrameIO io = new FrameIO(Integer.getInteger(MAX_FRAME_PROPERTY, 256 << 20));

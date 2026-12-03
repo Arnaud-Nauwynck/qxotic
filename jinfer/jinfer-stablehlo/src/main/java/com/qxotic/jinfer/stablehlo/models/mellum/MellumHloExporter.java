@@ -31,10 +31,10 @@ import java.util.Map;
  * <p>Norms: {@code Norms.rmsnormRowsGgml} sums the squares in double; the value is the plain
  * RMS-norm's, {@link Norm#rms}.
  *
- * <p>KV caches: every layer gets a linear {@code [Ctx, kvDim]} f16 cache, also the window layers
- * (Java keeps a ring of {@code min(Ctx, W)} slots there). The window mask keeps the logits equal;
- * only memory is spent. Checkpoints still interoperate with {@code MellumCheckpointCodec} through
- * {@code KvCheckpoints}: its blob holds one row per position for every layer.
+ * <p>KV caches: f16, a ring of {@code min(Ctx, W)} rows on the sliding layers (slot {@code pos mod
+ * W}, as the Java model keeps them; {@code Options.withLinearCaches()} for linear ones), {@code
+ * [Ctx, kvDim]} on the others. Same layout as the Java state, so checkpoints interoperate with
+ * {@code MellumCheckpointCodec} through {@code KvCheckpoints} (one row per position per layer).
  */
 public final class MellumHloExporter {
 
@@ -47,9 +47,10 @@ public final class MellumHloExporter {
             int[] rowCounts,
             ElementType weightType,
             Map<String, Quant.Format> formats,
-            Moe.Impl moe) {
+            Moe.Impl moe,
+            boolean ringCaches) {
         public Options(int contextCapacity, int... rowCounts) {
-            this(contextCapacity, rowCounts, FloatType.F32, Map.of(), Moe.Impl.AUTO);
+            this(contextCapacity, rowCounts, FloatType.F32, Map.of(), Moe.Impl.AUTO, true);
         }
 
         public Options {
@@ -57,15 +58,22 @@ public final class MellumHloExporter {
         }
 
         public Options withWeightType(ElementType type) {
-            return new Options(contextCapacity, rowCounts, type, formats, moe);
+            return new Options(contextCapacity, rowCounts, type, formats, moe, ringCaches);
         }
 
         public Options withFormats(Map<String, Quant.Format> formats) {
-            return new Options(contextCapacity, rowCounts, weightType, formats, moe);
+            return new Options(contextCapacity, rowCounts, weightType, formats, moe, ringCaches);
+        }
+
+        /**
+         * Linear {@code [Ctx, kvDim]} caches on the sliding layers too (more memory, same logits).
+         */
+        public Options withLinearCaches() {
+            return new Options(contextCapacity, rowCounts, weightType, formats, moe, false);
         }
 
         public Options withMoe(Moe.Impl impl) {
-            return new Options(contextCapacity, rowCounts, weightType, formats, impl);
+            return new Options(contextCapacity, rowCounts, weightType, formats, impl, ringCaches);
         }
 
         public Quant.Format format(String name) {
@@ -141,11 +149,24 @@ public final class MellumHloExporter {
         return s;
     }
 
-    /** Per layer, K then V, {@code [Ctx, kvDim]} f16 (linear also on window layers). */
+    /**
+     * Sliding layers keep a ring of {@code slidingWindow} rows, as the Java model does ({@code
+     * kvCachePositions = min(capacity, W)}, slot {@code pos & (W−1)}), unless linear caches were
+     * asked for.
+     */
+    private boolean ring(boolean sliding) {
+        return sliding && options.ringCaches() && c.slidingWindow() < options.contextCapacity();
+    }
+
+    /**
+     * Per layer, K then V, f16: {@code [W, kvDim]} rings on sliding layers, else {@code [Ctx,
+     * kvDim]}.
+     */
     private List<Slot> stateSlots() {
-        TensorType cache = TensorType.of(FloatType.F16, options.contextCapacity(), kvDim);
         List<Slot> s = new ArrayList<>();
         for (int l = 0; l < c.numberOfLayers(); l++) {
+            long rows = ring(c.isSwa()[l]) ? c.slidingWindow() : options.contextCapacity();
+            TensorType cache = TensorType.of(FloatType.F16, rows, kvDim);
             s.add(new Slot("blk." + l + ".key_cache", cache));
             s.add(new Slot("blk." + l + ".value_cache", cache));
         }
@@ -202,6 +223,9 @@ public final class MellumHloExporter {
         Attention.Spec spec = Attention.Spec.causal(heads, kvHeads, hd).withBatchKvF32();
         if (window) {
             spec = spec.withWindow(c.slidingWindow());
+        }
+        if (ring(window)) {
+            spec = spec.withRing();
         }
         Map<String, Value> state = e.state();
         Attention.Result r =

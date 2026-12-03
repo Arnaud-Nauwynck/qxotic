@@ -1,6 +1,7 @@
 package com.qxotic.jinfer.bench;
 
 import com.qxotic.format.gguf.GGUF;
+import com.qxotic.format.json.Json;
 import com.qxotic.jam.JAM;
 import com.qxotic.jinfer.Batch;
 import com.qxotic.jinfer.CheckpointCodec;
@@ -12,6 +13,7 @@ import com.qxotic.jinfer.Segments;
 import com.qxotic.jinfer.Views;
 import com.qxotic.jinfer.cache.PromptCache;
 import com.qxotic.jinfer.chat.ChatEngine;
+import com.qxotic.jinfer.chat.ChatTemplate;
 import com.qxotic.jinfer.chat.Content;
 import com.qxotic.jinfer.chat.LoadedModel;
 import com.qxotic.jinfer.chat.Message;
@@ -25,6 +27,7 @@ import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.media.Multimodal;
 import com.qxotic.jinfer.models.lfm3.Lfm3;
 import com.qxotic.jinfer.models.qwen35.Qwen35;
+import com.qxotic.toknroll.IntSequence;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -40,7 +43,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /**
  * A llama-bench-parity harness driving every model through the generic loader ({@link Models#load}
@@ -82,8 +84,17 @@ import java.util.stream.Collectors;
  * {@code --media <file>} and a vision port - projected-media cold versus warm latency. State
  * allocation time and peak RSS (VmHWM) are reported per model.
  *
+ * <p>Every measurement is warmed up first: the parity tests adaptively (above), each capability
+ * metric with {@code --cap-warmup} unrecorded rounds before {@code --cap-reps} recorded ones
+ * (median reported), and the {@code --check} greedy run after {@code --check-warmup} identical
+ * runs.
+ *
+ * <p>{@code --json <file>} also writes the run as one JSON document ({@link BenchJson}): the same
+ * numbers with every repetition, plus what the tables leave out - load time, the model class that
+ * actually ran (a Java port or a StableHLO runner), and the backend settings in effect.
+ *
  * <pre>jinfer-bench -m model.gguf [-m ...] [-p 512] [-n 128] [-d 0] [-r 5] [-w 2] [--ctx N]
- *                  [--media image.png]</pre>
+ *                  [--media image.png] [--json report.json]</pre>
  */
 public final class JinferBench {
 
@@ -98,8 +109,10 @@ public final class JinferBench {
         List<String> models = new ArrayList<>();
         Map<String, Path> companions = new LinkedHashMap<>();
         int p = 512, n = 128, depth = 0, reps = 5, warmup = 2, ctx = 0, threads = 0;
+        int capWarmup = 2, capReps = 3, checkSteps = 0, checkWarmup = 3;
         boolean noWarmup = false, runCapabilities = true;
-        Path media = null;
+        Path media = null, json = null;
+        String expectBackend = null;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "-m", "--model" -> models.add(args[++i]);
@@ -119,9 +132,15 @@ public final class JinferBench {
                 case "-w", "--warmup" -> warmup = Integer.parseInt(args[++i]);
                 case "--no-warmup" -> noWarmup = true;
                 case "--no-capabilities" -> runCapabilities = false;
+                case "--cap-warmup" -> capWarmup = Integer.parseInt(args[++i]);
+                case "--cap-reps" -> capReps = Integer.parseInt(args[++i]);
+                case "--check" -> checkSteps = Integer.parseInt(args[++i]);
+                case "--check-warmup" -> checkWarmup = Integer.parseInt(args[++i]);
                 case "--ctx" -> ctx = Integer.parseInt(args[++i]);
                 case "-t", "--threads" -> threads = Integer.parseInt(args[++i]);
                 case "--media" -> media = Path.of(args[++i]);
+                case "--json" -> json = Path.of(args[++i]);
+                case "--expect-backend" -> expectBackend = args[++i];
                 case "-h", "--help" -> {
                     usage(System.out);
                     return;
@@ -134,6 +153,9 @@ public final class JinferBench {
             }
         }
         if (reps < 1) throw new IllegalArgumentException("repetitions must be >= 1, got: " + reps);
+        if (capReps < 1 || capWarmup < 0 || checkWarmup < 0 || checkSteps < 0)
+            throw new IllegalArgumentException(
+                    "--cap-reps must be >= 1; --cap-warmup, --check, --check-warmup >= 0");
         if (models.isEmpty()) {
             usage(System.err);
             System.exit(2);
@@ -143,15 +165,46 @@ public final class JinferBench {
         // -t sets the engine's one thread budget (BEFORE RuntimeFlags initializes); without it
         // the run measures the engine's own default - one thread per physical core.
         if (threads > 0) System.setProperty("jinfer.threads", Integer.toString(threads));
-        System.out.println(header(threads > 0));
+        boolean threadsRequested = threads > 0;
+        System.out.println(header(threadsRequested));
         if (threads <= 0) threads = RuntimeFlags.THREADS;
+        BenchJson report =
+                json == null
+                        ? null
+                        : new BenchJson(
+                                runtimeJson(threadsRequested),
+                                paramsJson(
+                                        p,
+                                        n,
+                                        depth,
+                                        reps,
+                                        warmup,
+                                        noWarmup,
+                                        ctx,
+                                        runCapabilities,
+                                        capWarmup,
+                                        capReps,
+                                        checkSteps,
+                                        checkWarmup));
 
         List<Row> rows = new ArrayList<>();
         List<CapRow> caps = new ArrayList<>();
         for (String path : models) {
             System.err.printf("loading %s ...%n", path);
+            long loadStart = System.nanoTime();
             BenchModel<?> bench = BenchModel.open(Path.of(path), companions);
+            double loadMs = (System.nanoTime() - loadStart) / 1e6;
             String name = name(path);
+            Map<String, Object> backend = backendDescription(bench.loaded.model());
+            System.err.printf("  backend: %s %s%n", backend.get("id"), backend);
+            if (expectBackend != null && !expectBackend.equals(backend.get("id"))) {
+                System.err.printf(
+                        "jinfer-bench: %s ran on %s, not on the expected %s%n",
+                        name, backend.get("id"), expectBackend);
+                System.exit(3);
+            }
+            int firstRow = rows.size();
+            CapRow cap = null;
             String suffix = depth == 0 ? "" : "@d" + depth;
             if (bench.decision)
                 System.err.printf(
@@ -186,8 +239,47 @@ public final class JinferBench {
                                 warmup,
                                 reps,
                                 noWarmup));
-            if (runCapabilities && !bench.decision)
-                caps.add(capabilities(bench, name, p > 0 ? p : 512, Math.max(n, 16), media));
+            Map<String, Object> check = null;
+            if (checkSteps > 0 && !bench.decision) {
+                try {
+                    check = check(bench, checkSteps, checkWarmup);
+                } catch (RuntimeException failed) {
+                    System.err.printf("  check failed: %s%n", failed);
+                    check = Map.of("error", String.valueOf(failed));
+                }
+            }
+            if (runCapabilities && !bench.decision) {
+                try {
+                    cap =
+                            capabilities(
+                                    bench,
+                                    name,
+                                    p > 0 ? p : 512,
+                                    Math.max(n, 16),
+                                    media,
+                                    capWarmup,
+                                    capReps);
+                } catch (RuntimeException failed) {
+                    // the throughput rows stand; the report says why this pass is missing (e.g. a
+                    // StableHLO program exported with a context below the engine's)
+                    System.err.printf("  capabilities failed: %s%n", failed);
+                    cap = failedCapabilities(name, failed);
+                }
+                caps.add(cap);
+            }
+            if (report != null) {
+                report.addModel(
+                        modelJson(
+                                Path.of(path),
+                                name,
+                                bench,
+                                loadMs,
+                                backend,
+                                rows.subList(firstRow, rows.size()),
+                                cap,
+                                check));
+                report.write(json);
+            }
         }
         printTable(rows);
         if (!caps.isEmpty()) printCaps(caps);
@@ -319,6 +411,12 @@ public final class JinferBench {
             loaded.model().ingest(state, Batch.step(tok));
         }
 
+        /** The last output row's logits, read back to the heap. */
+        float[] logits() {
+            return Views.toFloatArray(
+                    Views.castToSegmentBacked(loaded.model().logits(state), "logits"), "logits");
+        }
+
         float logits0() {
             return Views.getFloat(
                     Views.castToSegmentBacked(loaded.model().logits(state), "logits"), 0, "logits");
@@ -351,15 +449,18 @@ public final class JinferBench {
         System.err.printf("  %-12s state: ctx=%d depth=%d batch=%d%n", test, ctx, depth, batch);
         model.prepareDepth(prefix);
 
+        int passes = 0;
+        boolean settled = false;
+        List<Double> warmupTps = new ArrayList<>();
         if (noWarmup) {
             System.err.printf("  %-6s warmup skipped (--no-warmup)%n", test);
         } else {
             final double TOL = 0.03;
             final int WINDOW = 3, MAX = Math.max(minWarmup, 30);
             double[] recent = new double[WINDOW];
-            int passes = 0;
             while (passes < MAX) {
                 double t = runOnce(model, prefix, prompt, count, prefill, vocab);
+                warmupTps.add(t);
                 recent[passes % WINDOW] = t;
                 passes++;
                 System.err.printf("  %-6s [warmup %2d] %8.2f t/s%n", test, passes, t);
@@ -369,10 +470,21 @@ public final class JinferBench {
                         lo = Math.min(lo, v);
                         hi = Math.max(hi, v);
                     }
-                    if ((hi - lo) / lo < TOL) break;
+                    if ((hi - lo) / lo < TOL) {
+                        settled = true;
+                        break;
+                    }
                 }
             }
-            System.err.printf("  %-6s stabilized after %d warmup passes%n", test, passes);
+            if (settled) {
+                System.err.printf("  %-6s stabilized after %d warmup passes%n", test, passes);
+            } else {
+                // reported, not fatal: the reps still run, the report marks them unsettled
+                System.err.printf(
+                        "  %-6s NOT stabilized after %d warmup passes (3%% over 3): noisy"
+                                + " machine?%n",
+                        test, passes);
+            }
         }
 
         double[] tps = new double[reps];
@@ -380,7 +492,21 @@ public final class JinferBench {
             tps[i] = runOnce(model, prefix, prompt, count, prefill, vocab);
             System.err.printf("  %-6s [rep    %2d] %8.2f t/s%n", test, i, tps[i]);
         }
-        return new Row(name, threads, test, mean(tps), stddev(tps));
+        return new Row(
+                name,
+                threads,
+                test,
+                mean(tps),
+                stddev(tps),
+                prefill ? "pp" : "tg",
+                count,
+                depth,
+                ctx,
+                batch,
+                passes,
+                settled,
+                warmupTps.stream().mapToDouble(Double::doubleValue).toArray(),
+                tps);
     }
 
     /**
@@ -424,9 +550,136 @@ public final class JinferBench {
 
     /** Synthetic in-range token ids - throughput is content-independent. */
     private static int[] fillerTokens(int vocab, int count) {
+        return fillerTokens(vocab, count, 0);
+    }
+
+    /** Filler variant {@code seed}: from its first token on, unlike any other seed's. */
+    private static int[] fillerTokens(int vocab, int count, int seed) {
         int[] ids = new int[count];
-        for (int i = 0; i < count; i++) ids[i] = (i * 17 + 1) % vocab;
+        for (int i = 0; i < count; i++) ids[i] = (int) ((i * 17L + 1 + seed * 7919L) % vocab);
         return ids;
+    }
+
+    // ---- correctness: a warmed-up greedy run other backends are compared against ----
+
+    /**
+     * The fixed text every backend continues; encoded without chat template, after the model's
+     * prompt start ({@link ChatTemplate#promptStart}: its BOS, if it wants one), as {@code
+     * ChatEngine.prepareRaw} feeds a raw prompt. Without it some models (LFM2.5) only emit '.' then
+     * their end-of-turn token, a check that says little.
+     */
+    static final String CHECK_TEXT =
+            "The Eiffel Tower is in Paris, the capital of France. The capital of Italy is";
+
+    /** Top entries recorded per greedy step: the argmax and the runners-up (ties, margins). */
+    private static final int CHECK_TOP = 5;
+
+    /**
+     * Greedy decode of {@code steps} tokens after {@link #CHECK_TEXT}, run {@code warmup + 1}
+     * times; the last run is recorded. Cold JIT code is not bit-reproducible (logit drift up to a
+     * few 1e-2 on real models), so comparing backends on a first run would compare warm-up states,
+     * not backends. The record carries the token ids, the top logits of every step, the full logits
+     * after the prompt (base64 little-endian f32), and how the last run differs from the one before
+     * it ({@code repeat_*}: a backend that is not repeatable with itself cannot be held to a
+     * tolerance against another).
+     */
+    private static Map<String, Object> check(BenchModel<?> bench, int steps, int warmup) {
+        IntSequence start =
+                bench.loaded.template().map(ChatTemplate::promptStart).orElse(IntSequence.empty());
+        IntSequence text = IntSequence.wrap(bench.loaded.tokenizer().encodeToArray(CHECK_TEXT));
+        int[] prompt = text.startsWith(start) ? text.toArray() : start.concat(text).toArray();
+        bench.newState(prompt.length + steps + 1, UBATCH);
+        Greedy previous = null, last = null;
+        for (int run = 0; run <= warmup; run++) {
+            previous = last;
+            last = greedy(bench, prompt, steps);
+        }
+        Map<String, Object> c = new LinkedHashMap<>();
+        c.put("text", CHECK_TEXT);
+        c.put("prompt_start", BenchJson.ints(start.toArray()));
+        c.put("prompt_ids", BenchJson.ints(prompt));
+        c.put("steps", steps);
+        c.put("warmup_runs", warmup);
+        c.put("ids", BenchJson.ints(last.ids));
+        List<Object> top = new ArrayList<>();
+        for (int s = 0; s < steps; s++) {
+            Map<String, Object> t = new LinkedHashMap<>();
+            t.put("ids", BenchJson.ints(last.topIds[s]));
+            t.put("logits", BenchJson.numbers(toDoubles(last.topLogits[s])));
+            top.add(t);
+        }
+        c.put("top", top);
+        if (previous != null) {
+            c.put("repeat_same_ids", Arrays.equals(previous.ids, last.ids));
+            c.put("repeat_max_abs", BenchJson.number(maxAbsDiff(previous.first, last.first)));
+        }
+        java.nio.ByteBuffer bytes =
+                java.nio.ByteBuffer.allocate(last.first.length * Float.BYTES)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bytes.asFloatBuffer().put(last.first);
+        c.put("first_logits_f32le", java.util.Base64.getEncoder().encodeToString(bytes.array()));
+        System.err.printf(
+                "  check  %d greedy tokens after %d warm-up runs: %s%s%n",
+                steps,
+                warmup,
+                Arrays.toString(Arrays.copyOf(last.ids, Math.min(8, steps))),
+                previous == null
+                        ? ""
+                        : String.format(
+                                ", repeat max|d| %.2e%s",
+                                maxAbsDiff(previous.first, last.first),
+                                Arrays.equals(previous.ids, last.ids) ? "" : ", ids DIFFER"));
+        return c;
+    }
+
+    private record Greedy(int[] ids, int[][] topIds, float[][] topLogits, float[] first) {}
+
+    private static Greedy greedy(BenchModel<?> bench, int[] prompt, int steps) {
+        int[] ids = new int[steps];
+        int[][] topIds = new int[steps][];
+        float[][] topLogits = new float[steps][];
+        float[] first = null;
+        bench.reset();
+        bench.ingestPrefill(prompt);
+        for (int s = 0; s < steps; s++) {
+            if (s > 0) bench.ingestStep(ids[s - 1]);
+            float[] logits = bench.logits();
+            if (s == 0) first = logits;
+            topIds[s] = topK(logits, CHECK_TOP);
+            topLogits[s] = new float[topIds[s].length];
+            for (int k = 0; k < topIds[s].length; k++) topLogits[s][k] = logits[topIds[s][k]];
+            ids[s] = topIds[s][0];
+        }
+        return new Greedy(ids, topIds, topLogits, first);
+    }
+
+    /** Indices of the k largest values, largest first; ties to the lower index (argmax rule). */
+    static int[] topK(float[] xs, int k) {
+        int[] best = new int[Math.min(k, xs.length)];
+        Arrays.fill(best, -1);
+        for (int i = 0; i < xs.length; i++) {
+            for (int j = 0; j < best.length; j++) {
+                if (best[j] < 0 || xs[i] > xs[best[j]]) {
+                    System.arraycopy(best, j, best, j + 1, best.length - j - 1);
+                    best[j] = i;
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+
+    static double maxAbsDiff(float[] a, float[] b) {
+        double max = 0;
+        for (int i = 0; i < Math.min(a.length, b.length); i++)
+            max = Math.max(max, Math.abs((double) a[i] - b[i]));
+        return max;
+    }
+
+    private static double[] toDoubles(float[] xs) {
+        double[] out = new double[xs.length];
+        for (int i = 0; i < xs.length; i++) out[i] = xs[i];
+        return out;
     }
 
     // ---- capabilities: the engine-level metrics (cache, MTP, media live in ChatEngine) ----
@@ -438,16 +691,37 @@ public final class JinferBench {
             String cacheHit,
             String mtp,
             String media,
-            String peakRssMb) {}
+            String peakRssMb,
+            Map<String, Object> json) {}
 
     private static CapRow capabilities(
-            BenchModel<?> bench, String name, int promptLen, int gen, Path mediaPath)
+            BenchModel<?> bench,
+            String name,
+            int promptLen,
+            int gen,
+            Path mediaPath,
+            int warmupRounds,
+            int rounds)
             throws Exception {
         // state allocation, timed once on a capabilities-sized state (JIT-warm by now)
         long allocNanos = bench.newState(promptLen + gen + 16, UBATCH);
         String allocMs = String.format("%.1f", allocNanos / 1e6);
 
         String ttft = "n/a", cache = "n/a", mtp = "no draft head", media = "n/a";
+        Map<String, Object> json = new LinkedHashMap<>();
+        json.put("state_ms", BenchJson.number(allocNanos / 1e6));
+        json.put("ttft_ms", Json.NULL);
+        json.put("cache_hit_ms", Json.NULL);
+        json.put("cache_full_ms", Json.NULL);
+        json.put("cache_restored", Json.NULL);
+        json.put("mtp_accepted_pct", Json.NULL);
+        json.put("mtp_speedup", Json.NULL);
+        json.put("media_cold_ms", Json.NULL);
+        json.put("media_warm_ms", Json.NULL);
+        json.put("warmup_rounds", warmupRounds);
+        json.put("rounds", rounds);
+        Map<String, Object> samples = new LinkedHashMap<>();
+        json.put("samples", samples);
         // two engines over ONE loaded model: the cached one and its no-cache control (cache-hit
         // latency only means something against a full re-prefill of the same follow-up)
         PromptCache.Options noCache =
@@ -455,26 +729,53 @@ public final class JinferBench {
         try (ChatEngine engine = new ChatEngine(bench.loaded, name, PromptCache.Options.DEFAULTS);
                 ChatEngine control = new ChatEngine(bench.loaded, name, noCache)) {
             Sampler greedy = Sampling.GREEDY.sampler(bench.vocab());
-            int[] prompt = fillerTokens(bench.vocab(), promptLen);
 
-            // TTFT: a cold request's promptTime is prefill + first-token projection
-            ChatEngine.Completion cold = complete(engine, prompt, greedy, gen);
-            ttft = String.format("%.1f", cold.result().promptTime().toNanos() / 1e6);
-
-            // cache hit: TURN 2 - the cache's session law is "the prompt strictly extends a
-            // retained stream", so the workload is prompt + reply + a small delta, never a
-            // repeated identical prompt (a single-batch prompt cannot full-hit by construction:
-            // resume stops one position short, the last token always recomputes)
-            int[] followUp = followUp(prompt, cold.result().tokens(), bench.vocab());
-            ChatEngine.Completion hit = complete(engine, followUp, greedy, gen);
-            if (hit.restoredTokens() > 0) {
-                ChatEngine.Completion full = complete(control, followUp, greedy, gen);
-                double hitMs = hit.result().promptTime().toNanos() / 1e6;
-                double fullMs = full.result().promptTime().toNanos() / 1e6;
+            // Every metric runs warmupRounds unrecorded rounds, then `rounds` recorded ones and
+            // reports the median: the engine paths (sampler, cache bookkeeping, template, media
+            // projector) are code the parity tests never ran, so a single first call measures the
+            // JIT, not the model. Each round has its OWN prompt, so a round's cold request never
+            // hits a previous round's cache.
+            double[] ttfts = new double[rounds], hits = new double[rounds];
+            double[] fulls = new double[rounds];
+            int restored = 0;
+            boolean hitAlways = true;
+            for (int round = -warmupRounds; round < rounds; round++) {
+                int[] prompt = fillerTokens(bench.vocab(), promptLen, round + warmupRounds);
+                // TTFT: a cold request's promptTime is prefill + first-token projection
+                ChatEngine.Completion cold = complete(engine, prompt, greedy, gen);
+                // cache hit: TURN 2 - the cache's session law is "the prompt strictly extends a
+                // retained stream", so the workload is prompt + reply + a small delta, never a
+                // repeated identical prompt (a single-batch prompt cannot full-hit by
+                // construction: resume stops one position short, the last token recomputes)
+                int[] followUp = followUp(prompt, cold.result().tokens(), bench.vocab());
+                ChatEngine.Completion hit = complete(engine, followUp, greedy, gen);
+                ChatEngine.Completion full =
+                        hit.restoredTokens() > 0 ? complete(control, followUp, greedy, gen) : null;
+                if (round < 0) continue;
+                ttfts[round] = cold.result().promptTime().toNanos() / 1e6;
+                if (full == null) {
+                    hitAlways = false;
+                } else {
+                    hits[round] = hit.result().promptTime().toNanos() / 1e6;
+                    fulls[round] = full.result().promptTime().toNanos() / 1e6;
+                    restored = hit.restoredTokens();
+                }
+            }
+            double ttftMs = median(ttfts);
+            ttft = String.format("%.1f", ttftMs);
+            json.put("ttft_ms", BenchJson.number(ttftMs));
+            samples.put("ttft_ms", BenchJson.numbers(ttfts));
+            if (hitAlways) {
+                double hitMs = median(hits), fullMs = median(fulls);
+                json.put("cache_hit_ms", BenchJson.number(hitMs));
+                json.put("cache_full_ms", BenchJson.number(fullMs));
+                json.put("cache_restored", restored);
+                samples.put("cache_hit_ms", BenchJson.numbers(hits));
+                samples.put("cache_full_ms", BenchJson.numbers(fulls));
                 cache =
                         String.format(
                                 "%.1f vs %.1f (%.1fx, %d restored)",
-                                hitMs, fullMs, fullMs / hitMs, hit.restoredTokens());
+                                hitMs, fullMs, fullMs / hitMs, restored);
             }
 
             // MTP: decode with and without the draft head; acceptance from the pass itself. On
@@ -483,23 +784,28 @@ public final class JinferBench {
             // (they measured 0% accepted where the CLI measures a third on prose)
             if (engine.speculationReady()) {
                 ChatEngine.Request ask = textRequest("Explain how a hash map works.", gen);
-                engine.speculationDepth(0);
-                ChatEngine.Completion plain = complete(engine, ask);
-                engine.speculationDepth(4);
-                ChatEngine.Completion drafted = complete(engine, ask);
-                double plainTps = decodeTps(plain);
-                double mtpTps = decodeTps(drafted);
-                mtp =
-                        drafted.speculated()
-                                .map(
-                                        s ->
-                                                String.format(
-                                                        "%.0f%% accepted, %.2fx",
-                                                        100.0
-                                                                * s.accepted()
-                                                                / Math.max(1, s.drafted()),
-                                                        mtpTps / plainTps))
-                                .orElse("n/a");
+                double[] speedups = new double[rounds], accepted = new double[rounds];
+                for (int round = -warmupRounds; round < rounds; round++) {
+                    engine.speculationDepth(0);
+                    ChatEngine.Completion plain = complete(engine, ask);
+                    engine.speculationDepth(4);
+                    ChatEngine.Completion drafted = complete(engine, ask);
+                    if (round < 0) continue;
+                    speedups[round] = decodeTps(drafted) / decodeTps(plain);
+                    accepted[round] =
+                            drafted.speculated()
+                                    .map(s -> 100.0 * s.accepted() / Math.max(1, s.drafted()))
+                                    .orElse(Double.NaN);
+                }
+                double acceptedPct = median(accepted), speedup = median(speedups);
+                if (!Double.isNaN(acceptedPct)) {
+                    json.put("mtp_accepted_pct", BenchJson.number(acceptedPct));
+                    json.put("mtp_speedup", BenchJson.number(speedup));
+                    samples.put("mtp_speedup", BenchJson.numbers(speedups));
+                    mtp = String.format("%.0f%% accepted, %.2fx", acceptedPct, speedup);
+                } else {
+                    mtp = "n/a";
+                }
             }
 
             // projected media, cold (encoder projection) vs warm (media-cache replay)
@@ -508,16 +814,29 @@ public final class JinferBench {
                     && mm.projector(Media.Image.class).isPresent()) {
                 byte[] bytes = Files.readAllBytes(mediaPath);
                 var image = ImageCodec.decode(bytes);
-                ContentKey key = ContentKey.sha256(bytes);
-                // a different question after the same image: the prompt cache cannot serve the
-                // second pass from the first (the text differs), only the media cache can, so
-                // warm measures the projector replay and nothing else
-                long coldMedia =
-                        promptNanos(engine, mediaRequest(image, key, gen, "Describe this image."));
-                long warmMedia =
-                        promptNanos(
-                                engine, mediaRequest(image, key, gen, "What is in this picture?"));
-                media = String.format("%.1f / %.1f", coldMedia / 1e6, warmMedia / 1e6);
+                double[] colds = new double[rounds], warms = new double[rounds];
+                for (int round = -warmupRounds; round < rounds; round++) {
+                    // a fresh key per round: the media cache misses, so "cold" projects again
+                    ContentKey key = roundKey(bytes, round + warmupRounds);
+                    // a different question after the same image: the prompt cache cannot serve
+                    // the second pass from the first (the text differs), only the media cache
+                    // can, so warm measures the projector replay and nothing else
+                    long coldMedia =
+                            promptNanos(
+                                    engine, mediaRequest(image, key, gen, "Describe this image."));
+                    long warmMedia =
+                            promptNanos(
+                                    engine,
+                                    mediaRequest(image, key, gen, "What is in this picture?"));
+                    if (round < 0) continue;
+                    colds[round] = coldMedia / 1e6;
+                    warms[round] = warmMedia / 1e6;
+                }
+                media = String.format("%.1f / %.1f", median(colds), median(warms));
+                json.put("media_cold_ms", BenchJson.number(median(colds)));
+                json.put("media_warm_ms", BenchJson.number(median(warms)));
+                samples.put("media_cold_ms", BenchJson.numbers(colds));
+                samples.put("media_warm_ms", BenchJson.numbers(warms));
             }
         }
         long peak = peakRssBytes();
@@ -528,7 +847,37 @@ public final class JinferBench {
                 cache,
                 mtp,
                 media,
-                peak < 0 ? "n/a" : Long.toString(peak >> 20));
+                peak < 0 ? "n/a" : Long.toString(peak >> 20),
+                json);
+    }
+
+    /** A content key unique to one round, so the media cache cannot serve it from another. */
+    private static ContentKey roundKey(byte[] bytes, int round) {
+        byte[] salted = Arrays.copyOf(bytes, bytes.length + 4);
+        for (int i = 0; i < 4; i++) salted[bytes.length + i] = (byte) (round >>> (8 * i));
+        return ContentKey.sha256(salted);
+    }
+
+    private static double median(double[] xs) {
+        double[] sorted = xs.clone();
+        Arrays.sort(sorted);
+        int n = sorted.length;
+        return n == 0
+                ? Double.NaN
+                : n % 2 == 1 ? sorted[n / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+    }
+
+    private static CapRow failedCapabilities(String name, RuntimeException failed) {
+        long peak = peakRssBytes();
+        return new CapRow(
+                name,
+                "n/a",
+                "failed",
+                "failed",
+                "failed",
+                "failed",
+                peak < 0 ? "n/a" : Long.toString(peak >> 20),
+                Map.of("error", String.valueOf(failed)));
     }
 
     private static ChatEngine.Completion complete(
@@ -621,7 +970,21 @@ public final class JinferBench {
         return -1;
     }
 
-    private record Row(String model, int threads, String test, double mean, double stddev) {}
+    private record Row(
+            String model,
+            int threads,
+            String test,
+            double mean,
+            double stddev,
+            String kind,
+            int tokens,
+            int depth,
+            int ctx,
+            int batch,
+            int warmupPasses,
+            boolean warmupSettled,
+            double[] warmupTps,
+            double[] tps) {}
 
     private static void printTable(List<Row> rows) {
         List<String> ts =
@@ -695,22 +1058,172 @@ public final class JinferBench {
      * backends that loaded in the order the matmuls try them, and the thread budget.
      */
     static String header(boolean threadsRequested) {
-        String version = JinferBench.class.getPackage().getImplementationVersion();
-        String runtime =
-                System.getProperty("org.graalvm.nativeimage.imagecode") != null
-                        ? "native image"
-                        : Segments.FAST_VECTOR_JIT
-                                ? "GraalVM JIT"
-                                : "C2 (Vector API kernels de-intrinsified)";
-        String jam =
-                JAM.providers().stream().map(JAM.Provider::id).collect(Collectors.joining(", "));
+        String jam = String.join(", ", jamIds());
         return String.format(
                 "jinfer-bench %s | runtime: %s | jam: %s | threads: %d (%s)",
-                version == null ? "dev" : version,
-                runtime,
+                version(),
+                runtimeName(),
                 jam.isEmpty() ? "none (pure-Java floor)" : jam,
                 RuntimeFlags.THREADS,
                 threadsRequested ? "requested" : "engine default");
+    }
+
+    private static String version() {
+        String version = JinferBench.class.getPackage().getImplementationVersion();
+        return version == null ? "dev" : version;
+    }
+
+    private static String runtimeName() {
+        return System.getProperty("org.graalvm.nativeimage.imagecode") != null
+                ? "native image"
+                : Segments.FAST_VECTOR_JIT
+                        ? "GraalVM JIT"
+                        : "C2 (Vector API kernels de-intrinsified)";
+    }
+
+    /** The jam backends that loaded, in the order the matmuls try them. */
+    private static List<String> jamIds() {
+        return JAM.providers().stream().map(JAM.Provider::id).toList();
+    }
+
+    private static Map<String, Object> runtimeJson(boolean threadsRequested) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("version", version());
+        m.put("runtime", runtimeName());
+        m.put("java", System.getProperty("java.version", "?"));
+        m.put(
+                "vm",
+                System.getProperty("java.vm.vendor", "?")
+                        + " "
+                        + System.getProperty("java.vm.name", "?")
+                        + " "
+                        + System.getProperty("java.vm.version", "?"));
+        m.put("jam", new ArrayList<Object>(jamIds()));
+        m.put("threads", RuntimeFlags.THREADS);
+        m.put("threads_requested", threadsRequested);
+        m.put(
+                "os",
+                System.getProperty("os.name", "?") + " " + System.getProperty("os.version", ""));
+        m.put("arch", System.getProperty("os.arch", "?"));
+        m.put("cpu", BenchJson.orNull(BenchJson.cpuModel()));
+        m.put("processors", Runtime.getRuntime().availableProcessors());
+        return m;
+    }
+
+    private static Map<String, Object> paramsJson(
+            int p,
+            int n,
+            int depth,
+            int reps,
+            int warmup,
+            boolean noWarmup,
+            int ctx,
+            boolean capabilities,
+            int capWarmup,
+            int capReps,
+            int checkSteps,
+            int checkWarmup) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("n_prompt", p);
+        m.put("n_gen", n);
+        m.put("n_depth", depth);
+        m.put("repetitions", reps);
+        m.put("warmup", warmup);
+        m.put("no_warmup", noWarmup);
+        m.put("ctx", ctx);
+        m.put("capabilities", capabilities);
+        m.put("capability_warmup", capWarmup);
+        m.put("capability_reps", capReps);
+        m.put("check_steps", checkSteps);
+        m.put("check_warmup", checkWarmup);
+        return m;
+    }
+
+    /**
+     * One model's entry. {@code model_class} is the class that actually runs the forward pass: a
+     * Java port, or a StableHLO runner's model when {@code jinfer.hlo.backend} took the load over.
+     */
+    private static Map<String, Object> modelJson(
+            Path path,
+            String name,
+            BenchModel<?> bench,
+            double loadMs,
+            Map<String, Object> backend,
+            List<Row> rows,
+            CapRow cap,
+            Map<String, Object> check)
+            throws IOException {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", name);
+        m.put("path", path.toAbsolutePath().toString());
+        m.put("file_bytes", Files.size(path));
+        m.put("architecture", BenchJson.orNull(architecture(path)));
+        m.put("model_class", bench.loaded.model().getClass().getName());
+        m.put("decision", bench.decision);
+        m.put("load_ms", BenchJson.number(loadMs));
+        m.put("backend", backend);
+        long peak = peakRssBytes();
+        m.put("peak_rss_mb", peak < 0 ? Json.NULL : (Object) (peak >> 20));
+        List<Object> tests = new ArrayList<>();
+        for (Row r : rows) {
+            Map<String, Object> t = new LinkedHashMap<>();
+            t.put("test", r.test);
+            t.put("kind", r.kind);
+            t.put("tokens", r.tokens);
+            t.put("depth", r.depth);
+            t.put("ctx", r.ctx);
+            t.put("batch", r.batch);
+            t.put("threads", r.threads);
+            t.put("warmup_passes", r.warmupPasses);
+            t.put("warmup_settled", r.warmupSettled);
+            t.put("warmup_tps", BenchJson.numbers(r.warmupTps));
+            t.put("tps", BenchJson.numbers(r.tps));
+            t.put("mean_tps", BenchJson.number(r.mean));
+            t.put("stddev_tps", BenchJson.number(r.stddev));
+            tests.add(t);
+        }
+        m.put("tests", tests);
+        m.put("capabilities", cap == null ? Json.NULL : cap.json);
+        m.put("check", check == null ? Json.NULL : check);
+        return m;
+    }
+
+    /**
+     * What computes {@code model}, with an {@code id} to match against {@code --expect-backend}.
+     *
+     * <p>A model that offers a public {@code backendDescription()} returning a map describes itself
+     * (the StableHLO runners' {@code HloLanguageModel}: route {@code hlo}, backend, weights and the
+     * export, compile and bind times); its id is {@code hlo-<backend>}. It is looked up by name so
+     * this harness needs no dependency on the experimental module. Any other model is a Java port
+     * on the jam kernels: id {@code jam-<first provider>}, the backend matmuls try first (the
+     * others are fallbacks for shapes it declines, reported as the {@code JAM_DECLINE} perf cliff).
+     */
+    static Map<String, Object> backendDescription(Object model) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            java.lang.reflect.Method describe = model.getClass().getMethod("backendDescription");
+            if (describe.invoke(model) instanceof Map<?, ?> described) {
+                described.forEach((k, v) -> out.put(String.valueOf(k), v));
+                out.put("id", "hlo-" + out.getOrDefault("backend", "unknown"));
+                return out;
+            }
+        } catch (ReflectiveOperationException | RuntimeException notDescribed) {
+            // a Java port: described below
+        }
+        List<String> jam = jamIds();
+        out.put("id", jam.isEmpty() ? "java" : "jam-" + jam.get(0));
+        out.put("route", "java");
+        out.put("jam", new ArrayList<Object>(jam));
+        return out;
+    }
+
+    /** {@code general.architecture}, or null when the header cannot be read. */
+    private static String architecture(Path path) {
+        try {
+            return GGUF.read(path).getStringOrDefault("general.architecture", null);
+        } catch (Exception unreadable) {
+            return null;
+        }
     }
 
     private static void usage(PrintStream out) {
@@ -724,16 +1237,27 @@ public final class JinferBench {
                   -n, --n-gen <N>         decode tokens  (default 128; 0 to skip tg)
                   -d, --n-depth <N>       resident prefix tokens, prepared outside timing (default 0)
                   -r, --repetitions <N>   timed reps, >= 1 (default 5)
-                  -w, --warmup <N>        min warmup passes; warms adaptively until throughput settles (default 2)
+                  -w, --warmup <N>        min warmup passes; warms adaptively until throughput settles
+                                          within 3% over 3 passes, so never fewer than 3 (default 2)
                       --no-warmup         skip warmup runs before benchmarking
                       --no-capabilities   skip engine capability benchmarks
+                      --cap-warmup <N>    unrecorded rounds before each capability metric (default 2)
+                      --cap-reps <N>      recorded rounds per capability metric, median reported
+                                          (default 3)
+                      --check <N>         correctness record: greedy N tokens after a fixed text,
+                                          ids + top logits + first logits (needs --json; 0 = off)
+                      --check-warmup <N>  greedy runs before the recorded one (default 3)
                   -t, --threads <N>       force pp and tg threads (default: engine defaults,
                                           P-cores only on Apple Silicon)
                       --ctx <N>           override context size for both tests
                                           (default per test, as llama-bench: p for pp, n for tg)
                       --media <path>      also benchmark projected-media cold vs warm latency
                                           (needs a vision projector: --with media=<mmproj.gguf>)
-                      --with <cap=path>   attach a companion file (repeatable; CLI convention)\
+                      --with <cap=path>   attach a companion file (repeatable; CLI convention)
+                      --json <file>       also write the run as JSON (every rep, load time, the
+                                          model class that ran, backend settings)
+                      --expect-backend <id>  exit 3 unless every model runs on <id>: jam-native,
+                                          jam-vector, jam-scalar, hlo-xla, hlo-iree, ...\
                 """);
     }
 }
