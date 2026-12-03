@@ -160,7 +160,7 @@ abstract class AbstractMediaIT {
         // deliberating to the reasoning cap, and a span cut off there sometimes left no answer
         ChatResponse second = scene.chat(UserMessage.from("What color was it again? One word."));
         assertTrue(!second.aiMessage().text().isBlank());
-        String stats = model.engine.promptStats();
+        String stats = model.localEngine().promptStats();
         assertTrue(stats.contains("hits=") && !stats.contains("hits=0 "), stats);
     }
 

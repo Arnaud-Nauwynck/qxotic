@@ -18,6 +18,7 @@ jinfer-cli        chat, completion, pull and server executable
 jinfer-tts        speech executable (not published)
 jinfer-bench      generic language-model and embedding benchmarks
 jinfer-native     libjinfer: the C API as a GraalVM shared library
+jinfer-isolated   chat, embedding and reranking models in a supervised child JVM (not published)
 
 jinfer-fetch      HTTP GET through the JDK client or curl; Java 11, shared with toknroll
 jinfer-hub        model references, local cache and downloads

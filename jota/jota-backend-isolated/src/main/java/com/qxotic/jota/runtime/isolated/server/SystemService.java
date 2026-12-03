@@ -34,6 +34,10 @@ public final class SystemService implements IsolatedService {
                 String value = System.getProperty(Wire.reader(payload).string());
                 yield Wire.writer().string(value).toByteArray();
             }
+            case "env" -> {
+                String value = System.getenv(Wire.reader(payload).string());
+                yield Wire.writer().string(value).toByteArray();
+            }
             case "sleep" -> {
                 long millis = Wire.reader(payload).i64();
                 long deadline = System.nanoTime() + millis * 1_000_000L;
@@ -46,11 +50,18 @@ public final class SystemService implements IsolatedService {
                 yield new byte[0];
             }
             case "stream" -> {
-                int count = Wire.reader(payload).i32();
-                for (int i = 0; i < count && !context.isCancelled(); i++) {
-                    context.emit(Wire.writer().i32(i).toByteArray());
+                // (count[, millis between items]) -> the number of items emitted
+                Wire.Reader r = Wire.reader(payload);
+                int count = r.i32();
+                long pause = r.hasMore() ? r.i64() : 0;
+                int emitted = 0;
+                for (; emitted < count && !context.isCancelled(); emitted++) {
+                    context.emit(Wire.writer().i32(emitted).toByteArray());
+                    if (pause > 0) {
+                        Thread.sleep(pause);
+                    }
                 }
-                yield Wire.writer().i32(count).toByteArray();
+                yield Wire.writer().i32(emitted).toByteArray();
             }
             case "fail" -> throw new IllegalStateException(Wire.reader(payload).string());
             case "halt" -> {

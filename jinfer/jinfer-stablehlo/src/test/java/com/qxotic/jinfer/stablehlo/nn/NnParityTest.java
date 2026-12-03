@@ -173,6 +173,225 @@ class NnParityTest {
         }
     }
 
+    /**
+     * LFM's gated short conv against {@code Convolutions.shortConvScan}: a padded batch (5 rows, 3
+     * real) from a non-zero state, 3 taps, 40 channels (vector bands and a scalar tail).
+     */
+    @Test
+    void gatedShortConvMatchesShortConvScan() {
+        int rows = 5, count = 3, dim = 40, taps = 3, hist = taps - 1;
+        Random r = new Random(11);
+        float[] packed = random(r, rows * 3 * dim, 1f);
+        float[] kernel = random(r, dim * taps, 0.6f);
+        float[] state = random(r, hist * dim, 1f);
+
+        HloModule m = new HloModule();
+        HloFunction f = m.function("main");
+        Value pv = f.arg("packed", f32t(rows, 3L * dim));
+        Value kv = f.arg("kernel", f32t(dim, taps));
+        Value sv = f.arg("state", f32t(hist, dim));
+        Value cv = f.arg("count", TensorType.of(IntegerType.I32));
+        Value[] y = ShortConv.gated(f.body(), pv, kv, sv, cv);
+        f.returns(y[0], y[1]);
+        List<Object> out =
+                Hlo.run(
+                        checked(m),
+                        "main",
+                        f32(packed, rows, 3L * dim),
+                        f32(kernel, dim, taps),
+                        f32(state, hist, dim),
+                        i32(count));
+        float[] actual = toFloats(out.get(0));
+
+        try (Arena arena = Arena.ofShared()) {
+            MemoryAllocator<MemorySegment> mem = MemoryAllocators.ofArena(arena);
+            var conv = view(mem, state, hist * dim);
+            var y0 = Views.allocateF32(mem, count, dim);
+            com.qxotic.jinfer.kernels.Convolutions.shortConvScan(
+                    view(mem, kernel, dim * taps),
+                    conv,
+                    view(mem, java.util.Arrays.copyOf(packed, count * 3 * dim), count, 3L * dim),
+                    y0,
+                    count,
+                    dim,
+                    taps,
+                    3);
+            float[] expected = Views.toFloatArray(y0, "y");
+            assertClose(expected, java.util.Arrays.copyOf(actual, count * dim), 1e-6, 1e-5);
+            assertClose(Views.toFloatArray(conv, "state"), toFloats(out.get(1)), 0, 0);
+        }
+    }
+
+    /**
+     * {@link DeltaNet#causalConvSilu} against {@code Convolutions.causalDepthwiseSilu}: 8 rows from
+     * a non-zero state, 4 taps, 32 and 40 channels. The kernel's SiLU is {@code Ops.siluVec}, a
+     * rational tanh approximation within ~1.9e-5 of the exact sigmoid (measured 1e-5 here); the
+     * block computes the exact SiLU, hence the 3e-5 bound. The convolution itself is exact (the
+     * state, its last rows, is compared bit for bit).
+     */
+    @Test
+    void causalConvSiluMatchesKernel() {
+        for (int dim : new int[] {32, 40}) {
+            int rows = 8, taps = 4, hist = taps - 1;
+            Random r = new Random(5 + dim);
+            float[] x = random(r, rows * dim, 1f);
+            float[] kernel = random(r, dim * taps, 0.5f);
+            float[] state = random(r, hist * dim, 1f);
+            HloModule m = new HloModule();
+            HloFunction f = m.function("main");
+            Value[] y =
+                    DeltaNet.causalConvSilu(
+                            f.body(),
+                            f.arg("x", f32t(rows, dim)),
+                            f.arg("kernel", f32t(dim, taps)),
+                            f.arg("state", f32t(hist, dim)));
+            f.returns(y[0], y[1]);
+            List<Object> out =
+                    Hlo.run(
+                            checked(m),
+                            "main",
+                            f32(x, rows, dim),
+                            f32(kernel, dim, taps),
+                            f32(state, hist, dim));
+            try (Arena arena = Arena.ofShared()) {
+                MemoryAllocator<MemorySegment> mem = MemoryAllocators.ofArena(arena);
+                var st = view(mem, state, hist, dim);
+                var o = Views.allocateF32(mem, rows, dim);
+                com.qxotic.jinfer.kernels.Convolutions.causalDepthwiseSilu(
+                        view(mem, x, rows, dim),
+                        view(mem, kernel, dim, taps),
+                        st,
+                        o,
+                        rows,
+                        dim,
+                        taps);
+                System.out.printf(
+                        "conv %d: out max err %.2e%n",
+                        dim, Hlo.maxAbsErr(Views.toFloatArray(o, "o"), toFloats(out.get(0))));
+                assertClose(Views.toFloatArray(o, "o"), toFloats(out.get(0)), 3e-5, 0);
+                assertClose(Views.toFloatArray(st, "s"), toFloats(out.get(1)), 0, 0);
+            }
+        }
+    }
+
+    /**
+     * Kimi Delta Attention ({@link KimiDelta} gates, L2, scan, post-norm) against {@code
+     * KimiDeltaAttention.gates / normalizeQk / scan / postNorm}: 5 rows from a non-zero state, 3
+     * heads of 8 (vector path) or of 6 (scalar path), safe and legacy gates.
+     */
+    @Test
+    void kimiDeltaMatchesKernels() {
+        for (int hd : new int[] {8, 6}) {
+            for (boolean safe : new boolean[] {true, false}) {
+                kimiDelta(5, 3, hd, safe);
+            }
+        }
+    }
+
+    private static void kimiDelta(int rows, int heads, int hd, boolean safe) {
+        int inner = heads * hd;
+        float eps = 1e-5f, lb = -5f;
+        Random r = new Random(17 + hd);
+        float[] q = random(r, rows * inner, 1f), k = random(r, rows * inner, 1f);
+        float[] v = random(r, rows * inner, 1f), fp = random(r, rows * inner, 1f);
+        float[] bp = random(r, rows * heads, 1f), dt = random(r, inner, 0.5f);
+        float[] a = random(r, heads, 1f), state = random(r, heads * hd * hd, 0.3f);
+        float[] gate = random(r, rows * inner, 1f), w = random(r, hd, 1f);
+        if (!safe) {
+            for (int i = 0; i < heads; i++) {
+                a[i] = -Math.abs(a[i]);
+            }
+        }
+
+        HloModule m = new HloModule();
+        HloFunction f = m.function("main");
+        Value qv = f.arg("q", f32t(rows, inner)), kv = f.arg("k", f32t(rows, inner));
+        Value vv = f.arg("v", f32t(rows, inner)), fv = f.arg("f", f32t(rows, inner));
+        Value bv = f.arg("beta", f32t(rows, heads)), dv = f.arg("dt", f32t(inner));
+        Value av = f.arg("a", f32t(heads)), sv = f.arg("state", f32t(heads, hd, hd));
+        Value gv = f.arg("gate", f32t(rows, inner)), wv = f.arg("w", f32t(hd));
+        HloBuilder b = f.body();
+        Value[] g = KimiDelta.gates(b, fv, bv, dv, av, heads, hd, safe, lb);
+        Value[] y =
+                KimiDelta.scan(
+                        b,
+                        KimiDelta.l2(b, qv, heads, hd, eps),
+                        KimiDelta.l2(b, kv, heads, hd, eps),
+                        vv,
+                        g[0],
+                        g[1],
+                        sv,
+                        null);
+        f.returns(KimiDelta.postNorm(b, y[0], gv, wv, eps), y[1]);
+        List<Object> out =
+                Hlo.run(
+                        checked(m),
+                        "main",
+                        f32(q, rows, inner),
+                        f32(k, rows, inner),
+                        f32(v, rows, inner),
+                        f32(fp, rows, inner),
+                        f32(bp, rows, heads),
+                        f32(dt, inner),
+                        f32(a, heads),
+                        f32(state, heads, hd, hd),
+                        f32(gate, rows, inner),
+                        f32(w, hd));
+
+        try (Arena arena = Arena.ofShared()) {
+            MemoryAllocator<MemorySegment> mem = MemoryAllocators.ofArena(arena);
+            var qm = view(mem, q, rows, inner);
+            var km = view(mem, k, rows, inner);
+            var gm = Views.allocateF32(mem, rows, inner);
+            var betam = Views.allocateF32(mem, rows, heads);
+            var st = view(mem, state, heads, hd, hd);
+            var o = Views.allocateF32(mem, rows, inner);
+            var normed = Views.allocateF32(mem, rows, inner);
+            com.qxotic.jinfer.kernels.KimiDeltaAttention.gates(
+                    view(mem, fp, rows, inner),
+                    view(mem, bp, rows, heads),
+                    view(mem, dt, inner),
+                    view(mem, a, heads),
+                    gm,
+                    betam,
+                    rows,
+                    heads,
+                    hd,
+                    safe,
+                    lb);
+            com.qxotic.jinfer.kernels.KimiDeltaAttention.normalizeQk(qm, km, rows, heads, hd, eps);
+            com.qxotic.jinfer.kernels.KimiDeltaAttention.scan(
+                    qm,
+                    km,
+                    view(mem, v, rows, inner),
+                    gm,
+                    betam,
+                    st,
+                    o,
+                    Views.allocateF32(mem, heads, hd),
+                    rows,
+                    heads,
+                    hd);
+            com.qxotic.jinfer.kernels.KimiDeltaAttention.postNorm(
+                    o,
+                    view(mem, gate, rows, inner),
+                    view(mem, w, hd),
+                    normed,
+                    rows,
+                    heads,
+                    hd,
+                    eps);
+            String label = "hd " + hd + (safe ? " safe" : " legacy");
+            System.out.printf(
+                    "kda %s: out max err %.2e, state max err %.2e%n",
+                    label,
+                    Hlo.maxAbsErr(Views.toFloatArray(normed, "o"), toFloats(out.get(0))),
+                    Hlo.maxAbsErr(Views.toFloatArray(st, "s"), toFloats(out.get(1))));
+            assertClose(Views.toFloatArray(normed, "o"), toFloats(out.get(0)), 1e-5, 1e-5);
+            assertClose(Views.toFloatArray(st, "s"), toFloats(out.get(1)), 1e-5, 1e-5);
+        }
+    }
+
     @Test
     void swigluMatchesGemmSiluMultiplyGemm() {
         int rows = 2, dim = 16, hidden = 40;

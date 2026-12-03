@@ -70,6 +70,58 @@ public final class Rope {
     }
 
     /**
+     * cos and sin tables {@code [T, lanes]} for multi-axis positions (M-RoPE): {@code coords}
+     * {@code [T, S]} (any integer type) holds {@code S} coordinates per row, and lane {@code j}
+     * rotates by coordinate {@code laneSection[j]}: {@code angle[t, j] = coords[t, laneSection[j]]
+     * · f_j}. With equal coordinates this is {@link #cosSin}. The coordinate is picked by a one-hot
+     * sum, exact for coordinates below 2^24.
+     */
+    public static Value[] cosSinSections(
+            HloBuilder b, Value coords, int[] laneSection, Tables tables) {
+        long[] d = HloBuilder.dims(coords);
+        long t = d[0];
+        int lanes = tables.lanes();
+        if (laneSection.length != lanes) {
+            throw new IllegalArgumentException(
+                    laneSection.length + " lane sections for " + lanes + " lanes");
+        }
+        Value cf = b.convert(coords, FloatType.F32);
+        Value p = null;
+        for (int s = 0; s < d[1]; s++) {
+            float[] mask = new float[lanes];
+            boolean used = false;
+            for (int j = 0; j < lanes; j++) {
+                if (laneSection[j] == s) {
+                    mask[j] = 1f;
+                    used = true;
+                }
+            }
+            if (!used) {
+                continue;
+            }
+            Value column =
+                    b.broadcastInDim(
+                            b.reshape(b.sliceAxis(cf, 1, s, s + 1), t), new long[] {0}, t, lanes);
+            Value picked =
+                    b.mul(
+                            column,
+                            b.broadcastInDim(b.constantF32(mask, lanes), new long[] {1}, t, lanes));
+            p = p == null ? picked : b.add(p, picked);
+        }
+        Value f =
+                b.broadcastInDim(
+                        b.constantF32(tables.frequencies(), lanes), new long[] {1}, t, lanes);
+        Value angle = b.mul(p, f);
+        Value cos = b.cos(angle);
+        Value sin = b.sin(angle);
+        if (tables.amplitude() != 1f) {
+            cos = b.mulScalar(cos, tables.amplitude());
+            sin = b.mulScalar(sin, tables.amplitude());
+        }
+        return new Value[] {cos, sin};
+    }
+
+    /**
      * NeoX (rotate-half) rotation of {@code x} {@code [T, H, hd]}: dim {@code j} pairs with {@code
      * j + lanes}; dims from {@code 2·lanes} on are left as they are (partial rotary). {@code cos},
      * {@code sin} are {@code [T, lanes]}.

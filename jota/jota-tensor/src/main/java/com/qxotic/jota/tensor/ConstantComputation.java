@@ -84,7 +84,10 @@ record ConstantComputation(long rawBits, DataType dataType, Shape shape, Device 
         return MemoryView.of(memory, dataType, layout);
     }
 
-    private static long toBits(Number value, DataType dataType) {
+    /**
+     * The raw bits of {@code value} in {@code dataType}, at the type's own width (f16 / bf16: 16).
+     */
+    static long toBits(Number value, DataType dataType) {
         if (dataType == DataType.BOOL) {
             return value.intValue() != 0 ? 1L : 0L;
         }

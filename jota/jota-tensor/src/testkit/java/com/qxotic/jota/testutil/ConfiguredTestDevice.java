@@ -8,6 +8,12 @@ public final class ConfiguredTestDevice {
 
     public static final String TEST_DEVICE_PROPERTY = "jota.test.device";
 
+    /**
+     * Comma-separated device type ids (e.g. {@code xla}) that also run the tests otherwise limited
+     * to panama ("panama-only in runtime-agnostic lane"); a backend opts in once it passes them.
+     */
+    public static final String PANAMA_ONLY_OPT_IN_PROPERTY = "jota.test.panama-only.devices";
+
     private ConfiguredTestDevice() {}
 
     public static Device resolve() {
@@ -28,8 +34,32 @@ public final class ConfiguredTestDevice {
             case "mojo" -> resolvePreferredOrZero(environment, DeviceType.MOJO);
             case "opencl" -> resolvePreferredOrZero(environment, DeviceType.OPENCL);
             case "metal" -> resolvePreferredOrZero(environment, DeviceType.METAL);
-            default -> parseLogicalDevice(environment, raw);
+            // any other runtime by its device type id (backends outside jota-tensor, e.g. iree,
+            // xla): "<runtime>" means index 0
+            default ->
+                    normalized.contains(":")
+                            ? parseLogicalDevice(environment, raw)
+                            : resolvePreferredOrZero(environment, DeviceType.fromId(normalized));
         };
+    }
+
+    /**
+     * True when the configured device runs the panama-only tests: panama itself, or a device type
+     * listed in {@value #PANAMA_ONLY_OPT_IN_PROPERTY}.
+     */
+    public static boolean runsPanamaOnlyTests() {
+        Device device = resolve();
+        if (device.belongsTo(DeviceType.PANAMA)) {
+            return true;
+        }
+        String optIn = System.getProperty(PANAMA_ONLY_OPT_IN_PROPERTY, "");
+        for (String id : optIn.split(",")) {
+            String trimmed = id.trim().toLowerCase();
+            if (!trimmed.isEmpty() && device.belongsTo(DeviceType.fromId(trimmed))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static Device resolve(DeviceType type) {
@@ -78,7 +108,7 @@ public final class ConfiguredTestDevice {
                     case "opencl" -> DeviceType.OPENCL;
                     case "metal" -> DeviceType.METAL;
                     case "java" -> DeviceType.JAVA;
-                    default -> null;
+                    default -> runtime.isBlank() ? null : DeviceType.fromId(runtime);
                 };
         if (type == null) {
             throw invalidDevice(raw);
@@ -97,6 +127,6 @@ public final class ConfiguredTestDevice {
                         + "='"
                         + raw
                         + "'. Supported values: native, default, panama, c, hip, cuda, mojo,"
-                        + " opencl, metal, <runtime>:<index>");
+                        + " opencl, metal, <runtime>, <runtime>:<index>");
     }
 }

@@ -49,25 +49,8 @@ public final class DeltaNet {
      */
     public static Value[] causalConvSilu(
             HloBuilder b, Value x, Value taps, Value state, Value count) {
-        long t = HloBuilder.dims(x)[0];
-        long c = HloBuilder.dims(x)[1];
-        int kernel = (int) HloBuilder.dims(taps)[1];
-        Value xs = b.concatenate(0, state, x);
-        Value sum = null;
-        for (int k = 0; k < kernel; k++) {
-            Value tap = b.reshape(b.sliceAxis(taps, 1, k, k + 1), c);
-            Value term =
-                    b.mul(
-                            b.sliceAxis(xs, 0, k, k + t),
-                            b.broadcastInDim(tap, new long[] {1}, t, c));
-            sum = sum == null ? term : b.add(sum, term);
-        }
-        Value next =
-                count == null
-                        ? b.sliceAxis(xs, 0, t, t + kernel - 1)
-                        : b.dynamicSlice(
-                                xs, List.of(count, b.scalar(IntegerType.I32, 0)), kernel - 1, c);
-        return new Value[] {b.silu(sum), next};
+        Value[] conv = ShortConv.causal(b, x, taps, state, count);
+        return new Value[] {b.silu(conv[0]), conv[1]};
     }
 
     /**
@@ -107,19 +90,15 @@ public final class DeltaNet {
     public static Value[] gates(HloBuilder b, Value alpha, Value beta, Value dtBias, Value a) {
         long[] d = HloBuilder.dims(alpha);
         Value x = b.add(alpha, b.broadcastTo(dtBias, d));
-        Value e = b.exp(x);
-        Value soft =
-                b.select(
-                        b.compare(Cmp.GT, x, b.splatLike(x, 20)),
-                        x,
-                        b.select(b.compare(Cmp.LT, x, b.splatLike(x, -20)), e, b.log1p(e)));
+        Value soft = Activations.softplus(b, x);
         return new Value[] {b.mul(soft, b.broadcastTo(a, d)), b.logistic(beta)};
     }
 
     /**
      * The delta-rule recurrence over the {@code T} rows: one straight step for {@code T = 1}, a
-     * {@code while} loop otherwise. {@code q, k, v [T, Hs, hd]}, {@code g, beta [T, Hs]}, {@code
-     * state [Hs, hd, hd]} → {@code {out [T, Hs, hd], state'}}.
+     * {@code while} loop otherwise. {@code q, k, v [T, Hs, hd]}, {@code beta [T, Hs]}, {@code g [T,
+     * Hs]} or per key channel {@code [T, Hs, hd]} (see {@link #step}), {@code state [Hs, hd, hd]} →
+     * {@code {out [T, Hs, hd], state'}}.
      */
     public static Value[] scan(
             HloBuilder b, Value q, Value k, Value v, Value g, Value beta, Value state) {
@@ -142,6 +121,7 @@ public final class DeltaNet {
             Value count) {
         long[] d = HloBuilder.dims(q);
         long t = d[0], hs = d[1], hd = d[2];
+        boolean perChannel = HloBuilder.dims(g).length == 3;
         if (t == 1) {
             Value[] r =
                     step(
@@ -150,7 +130,7 @@ public final class DeltaNet {
                             b.reshape(q, hs, hd),
                             b.reshape(k, hs, hd),
                             b.reshape(v, hs, hd),
-                            b.reshape(g, hs),
+                            perChannel ? b.reshape(g, hs, hd) : b.reshape(g, hs),
                             b.reshape(beta, hs));
             return new Value[] {b.reshape(r[0], 1, hs, hd), r[1]};
         }
@@ -174,7 +154,13 @@ public final class DeltaNet {
                                     bb.reshape(bb.dynamicSlice(c.arg(4), at3, 1, hs, hd), hs, hd);
                             Value vi =
                                     bb.reshape(bb.dynamicSlice(c.arg(5), at3, 1, hs, hd), hs, hd);
-                            Value gi = bb.reshape(bb.dynamicSlice(c.arg(6), at2, 1, hs), hs);
+                            Value gi =
+                                    perChannel
+                                            ? bb.reshape(
+                                                    bb.dynamicSlice(c.arg(6), at3, 1, hs, hd),
+                                                    hs,
+                                                    hd)
+                                            : bb.reshape(bb.dynamicSlice(c.arg(6), at2, 1, hs), hs);
                             Value bi = bb.reshape(bb.dynamicSlice(c.arg(7), at2, 1, hs), hs);
                             Value[] r = step(bb, c.arg(1), qi, ki, vi, gi, bi);
                             Value out =
@@ -196,13 +182,16 @@ public final class DeltaNet {
 
     /**
      * One row: {@code S ← S·exp(g)}; {@code sk = S·k}; {@code δ = (v − sk)·β}; {@code S ← S + δ⊗k};
-     * {@code o = S·q}. {@code q, k, v [Hs, hd]}, {@code g, beta [Hs]}, {@code s [Hs, hd, hd]}.
+     * {@code o = S·q}. {@code q, k, v [Hs, hd]}, {@code beta [Hs]}, {@code s [Hs, hd(j), hd(i)]};
+     * {@code g [Hs]} (one decay per head) or {@code [Hs, hd]} (Kimi Delta Attention: one per key
+     * channel {@code i}).
      */
     static Value[] step(HloBuilder b, Value s, Value q, Value k, Value v, Value g, Value beta) {
         long[] sd = HloBuilder.dims(s);
         long[] vd = HloBuilder.dims(v);
         long[] batch = {0};
-        Value decayed = b.mul(s, b.broadcastInDim(b.exp(g), batch, sd));
+        long[] gMap = HloBuilder.dims(g).length == 2 ? new long[] {0, 2} : batch;
+        Value decayed = b.mul(s, b.broadcastInDim(b.exp(g), gMap, sd));
         Value sk = b.dotGeneral(decayed, k, batch, batch, new long[] {2}, new long[] {1});
         Value delta = b.mul(b.sub(v, sk), b.broadcastInDim(beta, batch, vd));
         Value outer =

@@ -32,9 +32,18 @@ public final class IsolatedCrashException extends IsolatedException {
      * @param exitCode the exit code, or -1 if the process is still running (broken connection)
      * @param stderrTail the last lines the child wrote on stderr, if captured
      * @param hsErrFile the HotSpot fatal error log, when the JVM wrote one
+     * @param reason what happened, e.g. {@code died} or {@code was killed: ...}
+     * @param stdoutFile the file the child's standard output went to, unless inherited
+     * @param stderrFile the file the child's standard error went to, unless inherited
      */
     public record CrashReport(
-            long pid, int exitCode, String stderrTail, Optional<Path> hsErrFile, String reason) {
+            long pid,
+            int exitCode,
+            String stderrTail,
+            Optional<Path> hsErrFile,
+            String reason,
+            Optional<Path> stdoutFile,
+            Optional<Path> stderrFile) {
 
         /**
          * The header of the HotSpot fatal error log: the fault (e.g. {@code SIGSEGV (0xb) at
@@ -67,9 +76,22 @@ public final class IsolatedCrashException extends IsolatedException {
             }
         }
 
-        /** The signal that killed the child, decoded from {@code 128 + signo} on Unix. */
+        /**
+         * What killed the child, decoded from its exit code: the signal on Unix ({@code 128 +
+         * signo}, e.g. {@code SIGSEGV}), the NTSTATUS on Windows (e.g. {@code 0xC0000005
+         * EXCEPTION_ACCESS_VIOLATION}).
+         */
         public Optional<String> signal() {
-            if (exitCode <= 128 || exitCode > 128 + 64 || IsolationConfig.isWindows()) {
+            return decodeExitCode(exitCode, IsolationConfig.isWindows());
+        }
+
+        /** {@link #signal()} for a given platform. */
+        static Optional<String> decodeExitCode(int exitCode, boolean windows) {
+            return windows ? ntStatus(exitCode) : unixSignal(exitCode);
+        }
+
+        private static Optional<String> unixSignal(int exitCode) {
+            if (exitCode <= 128 || exitCode > 128 + 64) {
                 return Optional.empty();
             }
             int signo = exitCode - 128;
@@ -87,6 +109,34 @@ public final class IsolatedCrashException extends IsolatedException {
             return Optional.of(name);
         }
 
+        /**
+         * Windows has no signals: a process killed by an unhandled exception exits with the
+         * exception's NTSTATUS ({@code 0xC...} codes, negative as an {@code int}); the MSVC
+         * runtime's {@code abort()} exits with 3.
+         */
+        private static Optional<String> ntStatus(int exitCode) {
+            if (exitCode == 3) {
+                return Optional.of("abort()");
+            }
+            if ((exitCode & 0xC0000000) != 0xC0000000) {
+                return Optional.empty();
+            }
+            String name =
+                    switch (exitCode) {
+                        case 0xC0000005 -> "EXCEPTION_ACCESS_VIOLATION";
+                        case 0xC0000006 -> "EXCEPTION_IN_PAGE_ERROR";
+                        case 0xC0000017 -> "STATUS_NO_MEMORY";
+                        case 0xC000001D -> "EXCEPTION_ILLEGAL_INSTRUCTION";
+                        case 0xC0000094 -> "EXCEPTION_INT_DIVIDE_BY_ZERO";
+                        case 0xC00000FD -> "EXCEPTION_STACK_OVERFLOW";
+                        case 0xC000013A -> "STATUS_CONTROL_C_EXIT";
+                        case 0xC0000374 -> "STATUS_HEAP_CORRUPTION";
+                        case 0xC0000409 -> "STATUS_STACK_BUFFER_OVERRUN (fail fast)";
+                        default -> "NTSTATUS";
+                    };
+            return Optional.of(String.format("0x%08X %s", exitCode, name));
+        }
+
         public String summary() {
             StringBuilder sb = new StringBuilder("Isolated JVM (pid ").append(pid).append(") ");
             sb.append(reason);
@@ -95,6 +145,8 @@ public final class IsolatedCrashException extends IsolatedException {
                 signal().ifPresent(s -> sb.append(" (").append(s).append(')'));
             }
             hsErrFile.ifPresent(f -> sb.append(", fatal error log ").append(f));
+            stderrFile.ifPresent(f -> sb.append(", stderr ").append(f));
+            stdoutFile.ifPresent(f -> sb.append(", stdout ").append(f));
             fatalError().ifPresent(f -> sb.append('\n').append(f));
             if (stderrTail != null && !stderrTail.isBlank()) {
                 sb.append("\n--- child stderr (tail) ---\n").append(stderrTail);

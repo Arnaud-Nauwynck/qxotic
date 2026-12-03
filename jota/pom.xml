@@ -23,6 +23,8 @@
     <module>jota-memory</module>
     <module>jota-tensor</module>
     <module>jota-stablehlo</module>
+    <module>jota-distributed-api</module>
+    <module>jota-distributed</module>
     <module>jota-backend-panama</module>
     <module>jota-backend-c</module>
     <module>jota-backend-hip</module>
@@ -30,6 +32,9 @@
     <module>jota-backend-mojo</module>
     <module>jota-backend-metal</module>
     <module>jota-backend-opencl</module>
+    <module>jota-backend-xla</module>
+    <module>jota-backend-iree</module>
+    <module>jota-backend-isolated</module>
   </modules>
 
   <properties>

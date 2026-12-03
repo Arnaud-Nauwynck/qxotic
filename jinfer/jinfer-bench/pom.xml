@@ -54,6 +54,7 @@
       <groupId>com.qxotic</groupId>
       <artifactId>safetensors</artifactId>
     </dependency>
+    <!-- the JSON report (option json) -->
     <dependency>
       <groupId>com.qxotic</groupId>
       <artifactId>json</artifactId>

@@ -3,6 +3,7 @@ package com.qxotic.jinfer.stablehlo.runtime;
 import com.qxotic.jinfer.stablehlo.program.ExportedModel;
 import com.qxotic.jinfer.stablehlo.program.ProgramManifest.EntryPoint;
 import com.qxotic.jinfer.stablehlo.program.ProgramManifest.Slot;
+import com.qxotic.jota.runtime.xla.XlaClientOptions;
 import com.qxotic.jota.runtime.xla.XlaPrograms;
 import com.qxotic.jota.runtime.xla.pjrt.CompileOptions;
 import com.qxotic.jota.runtime.xla.pjrt.PjrtApi;
@@ -26,6 +27,7 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,19 +49,67 @@ import java.util.Map;
  */
 public final class XlaHloRunner extends HloRunner {
 
+    private final PjrtApi api;
+    private final Map<String, Object> clientOptions;
     private final PjrtClient client;
     private final PjrtDevice device;
     private final Map<String, PjrtLoadedExecutable> executables = new LinkedHashMap<>();
     private final PjrtBuffer[] weights;
-    private final List<PjrtBuffer> state = new ArrayList<>();
+    private List<PjrtBuffer> state = new ArrayList<>();
 
     /**
      * Compiles every entry of {@code model} for the first device of {@code api}'s plugin; {@code
      * cacheDir} may be null (no disk cache).
      */
+    /** The PJRT plugin: library, PJRT C API version, platform and the plugin's attributes. */
+    @Override
+    public Map<String, Object> describe() {
+        Map<String, Object> d = new LinkedHashMap<>();
+        d.put("plugin", String.valueOf(api.library()));
+        d.put("pjrt_api", api.version());
+        d.put("platform", client.platformName() + " " + client.platformVersion());
+        d.put("devices", client.devices().size());
+        // the CPU plugin has no thread-count option: its intra-op pool follows the process
+        // affinity, which availableProcessors reflects (the matrix pins it with taskset)
+        d.put("available_processors", Runtime.getRuntime().availableProcessors());
+        d.put(
+                "client_options",
+                clientOptions.isEmpty()
+                        ? "none (the plugin's defaults)"
+                        : XlaClientOptions.describe(clientOptions));
+        Map<String, Object> attributes = new LinkedHashMap<>();
+        api.attributes()
+                .forEach(
+                        (k, v) ->
+                                attributes.put(
+                                        k,
+                                        v instanceof long[] a
+                                                ? Arrays.toString(a)
+                                                : String.valueOf(v)));
+        d.put("attributes", attributes);
+        return d;
+    }
+
     public XlaHloRunner(ExportedModel model, PjrtApi api, Path cacheDir) {
+        this(model, api, cacheDir, Map.of());
+    }
+
+    /**
+     * As {@link #XlaHloRunner(ExportedModel, PjrtApi, Path)}, with PJRT client create options
+     * ({@code jota.xla.client.options}, parsed by {@link XlaClientOptions#parse}): the GPU plugins
+     * take {@code preallocate}, {@code memory_fraction}, {@code visible_devices}, ...; the CPU
+     * plugin has no thread-count option.
+     */
+    public XlaHloRunner(
+            ExportedModel model, PjrtApi api, Path cacheDir, Map<String, Object> clientOptions) {
         super(model);
-        this.client = PjrtClient.create(api);
+        this.api = api;
+        this.clientOptions =
+                java.util.Collections.unmodifiableMap(new LinkedHashMap<>(clientOptions));
+        this.client =
+                clientOptions.isEmpty()
+                        ? PjrtClient.create(api)
+                        : PjrtClient.create(api, clientOptions);
         this.device = client.devices().get(0);
         this.weights = new PjrtBuffer[manifest.weights().size()];
         StableHloVersion target = XlaPrograms.target(api);
@@ -70,7 +120,7 @@ public final class XlaHloRunner extends HloRunner {
                             model.entryProgram(e.function()), XlaPrograms.Format.PORTABLE, target);
             executables.put(e.function(), compile(api, code, options, cacheDir));
         }
-        resetState();
+        start();
     }
 
     private PjrtLoadedExecutable compile(PjrtApi api, byte[] code, byte[] options, Path cacheDir) {
@@ -160,7 +210,27 @@ public final class XlaHloRunner extends HloRunner {
     }
 
     @Override
-    protected float[] invoke(EntryPoint entry, int[] tokens, int pos, int count) {
+    protected Object detachState() {
+        List<PjrtBuffer> s = state;
+        state = new ArrayList<>();
+        return s;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    protected void attachState(Object s) {
+        state.forEach(PjrtBuffer::close);
+        state = (List<PjrtBuffer>) s;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    protected void releaseState(Object s) {
+        ((List<PjrtBuffer>) s).forEach(PjrtBuffer::close);
+    }
+
+    @Override
+    protected MemorySegment invoke(EntryPoint entry, List<HostArgument> inputs, Arena arena) {
         for (int i = 0; i < weights.length; i++) {
             if (weights[i] == null) {
                 throw new IllegalStateException(
@@ -168,23 +238,9 @@ public final class XlaHloRunner extends HloRunner {
             }
         }
         List<PjrtBuffer> scalars = new ArrayList<>();
-        try (Arena arena = Arena.ofConfined()) {
-            scalars.add(
-                    upload(
-                            IntegerType.I32,
-                            HostData.fromInts(arena, tokens),
-                            new long[] {tokens.length}));
-            scalars.add(
-                    upload(
-                            IntegerType.I32,
-                            HostData.fromInts(arena, new int[] {pos}),
-                            new long[0]));
-            if (entry.padded()) {
-                scalars.add(
-                        upload(
-                                IntegerType.I32,
-                                HostData.fromInts(arena, new int[] {count}),
-                                new long[0]));
+        try {
+            for (HostArgument a : inputs) {
+                scalars.add(upload(a.type().elementType(), a.data(), a.type().dims()));
             }
             List<PjrtBuffer> args = new ArrayList<>(List.of(weights));
             args.addAll(state);
@@ -194,8 +250,8 @@ public final class XlaHloRunner extends HloRunner {
             state.forEach(PjrtBuffer::close);
             state.clear();
             state.addAll(out.subList(1, out.size()));
-            try (PjrtBuffer logits = out.get(0)) {
-                return HostData.toFloats(FloatType.F32, logits.toHost(arena));
+            try (PjrtBuffer first = out.get(0)) {
+                return first.toHost(arena);
             }
         } finally {
             scalars.forEach(PjrtBuffer::close);
@@ -228,7 +284,7 @@ public final class XlaHloRunner extends HloRunner {
     }
 
     @Override
-    public void close() {
+    protected void closeBackend() {
         state.forEach(PjrtBuffer::close);
         state.clear();
         for (PjrtBuffer w : weights) {

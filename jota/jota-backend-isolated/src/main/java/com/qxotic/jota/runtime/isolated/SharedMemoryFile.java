@@ -17,8 +17,13 @@ import java.util.Objects;
  *
  * <p>On Linux the default directory is {@code /dev/shm} (RAM, no disk I/O). A child crash does not
  * invalidate the parent's mapping: the file outlives the process.
+ *
+ * <p>Files are named {@code jota-shm-<creator pid>-<random>.bin}: when the creator was killed
+ * before deleting them (they live in RAM until deleted), {@link #deleteOrphans(Path)} finds them.
  */
 public final class SharedMemoryFile implements AutoCloseable {
+
+    private static final String PREFIX = "jota-shm-";
 
     private final Path path;
     private final Arena arena;
@@ -39,7 +44,8 @@ public final class SharedMemoryFile implements AutoCloseable {
             throw new IllegalArgumentException("size must be > 0: " + size);
         }
         try {
-            Path path = Files.createTempFile(dir, "jota-shm-", ".bin");
+            Path path =
+                    Files.createTempFile(dir, PREFIX + ProcessHandle.current().pid() + "-", ".bin");
             return map(path, size, true);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -74,6 +80,50 @@ public final class SharedMemoryFile implements AutoCloseable {
         } catch (IOException | RuntimeException e) {
             arena.close();
             throw e;
+        }
+    }
+
+    /**
+     * Deletes the files in {@code dir} whose creator process is gone (killed before it could delete
+     * them). Files of live processes, of other users (not deletable) and files not named by this
+     * class are left alone.
+     *
+     * @return how many files were deleted
+     */
+    public static int deleteOrphans(Path dir) {
+        int deleted = 0;
+        try (var files = Files.list(dir)) {
+            for (Path p : (Iterable<Path>) files::iterator) {
+                long pid = creatorPid(p.getFileName().toString());
+                if (pid > 0 && ProcessHandle.of(pid).isEmpty()) {
+                    try {
+                        if (Files.deleteIfExists(p)) {
+                            deleted++;
+                        }
+                    } catch (IOException e) {
+                        // not ours, or gone meanwhile
+                    }
+                }
+            }
+        } catch (IOException | UncheckedIOException e) {
+            // best effort
+        }
+        return deleted;
+    }
+
+    /** The creator pid in a {@code jota-shm-<pid>-<random>.bin} name, or -1. */
+    static long creatorPid(String name) {
+        if (!name.startsWith(PREFIX) || !name.endsWith(".bin")) {
+            return -1;
+        }
+        int dash = name.indexOf('-', PREFIX.length());
+        if (dash < 0) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(name.substring(PREFIX.length(), dash));
+        } catch (NumberFormatException e) {
+            return -1;
         }
     }
 
