@@ -58,22 +58,22 @@ import jdk.incubator.vector.VectorOperators;
  *
  * <p>Routing is {@code Dispatch}'s measured policy, verbatim: <b>decode</b> ({@code n == 1},
  * bandwidth-bound) is the Java floor (the dense dots beat jam's gemv there), except the C2 {@code
- * slowDot} k-quant exception ({@code Q4_K}/{@code Q5_K}/{@code Q6_K} on a JIT that doesn't
- * intrinsify the Vector API - those decode through jam) and the no-Vector-API case (every decode
- * jams). Quantized decode ({@code Q4_0}/{@code Q8_0}/{@code MXFP4}/{@code Q4_K}/{@code Q5_K}/{@code
- * Q6_K}, and the low-bit codes formats Q2_0/PQ2_0/PTQ1_0) uses native JAM's int8 gemv on AArch64
- * always (one activation requant feeds NEON SDOT), and the integer quants on x86 when the pool is
- * narrow enough that decode is compute-bound rather than DRAM-bound (see {@code nativeDecode});
- * {@code -Djinfer.q4.nativeDecode}/{@code jinfer.q8.nativeDecode}/{@code
- * jinfer.mxfp4.nativeDecode}/{@code jinfer.kq.nativeDecode}/{@code jinfer.lowbit.nativeDecode}
- * force either way. <b>Prefill</b> ({@code n > 1}, compute-bound) tries native jam, then Vector-API
- * jam, then pure-Java jam-scalar (its autovectorized gemm outruns the floor's dots several times
- * over), then the floor - jam is only offered a call when the dtype has a kernel AND k and the
- * weight offset are block-aligned ({@code Dispatch.f32io} collapses to {@code !inPlace}: {@code
- * a}/{@code c} are FP32 by construction). A runtime decline (EBUSY, older libjam) falls to the next
- * rung. A backend can be switched off with {@code -Djam.<id>.disabled=true} ({@code native}, {@code
- * vector}, {@code scalar}). With no jam backend enabled or on the classpath the path is
- * bit-identical to the floor.
+ * slowDot} byte-quant exception ({@code Q4_K}/{@code Q5_K}/{@code Q6_K}/{@code Q8_0}/{@code Q4_0}
+ * on a JIT that doesn't intrinsify the Vector API - those decode through jam) and the no-Vector-API
+ * case (every decode jams). Quantized decode ({@code Q4_0}/{@code Q8_0}/{@code MXFP4}/{@code
+ * Q4_K}/{@code Q5_K}/{@code Q6_K}, and the low-bit codes formats Q2_0/PQ2_0/PTQ1_0) uses native
+ * JAM's int8 gemv on AArch64 always (one activation requant feeds NEON SDOT), and the integer
+ * quants on x86 when the pool is narrow enough that decode is compute-bound rather than DRAM-bound
+ * (see {@code nativeDecode}); {@code -Djinfer.q4.nativeDecode}/{@code
+ * jinfer.q8.nativeDecode}/{@code jinfer.mxfp4.nativeDecode}/{@code jinfer.kq.nativeDecode}/{@code
+ * jinfer.lowbit.nativeDecode} force either way. <b>Prefill</b> ({@code n > 1}, compute-bound) tries
+ * native jam, then Vector-API jam, then pure-Java jam-scalar (its autovectorized gemm outruns the
+ * floor's dots several times over), then the floor - jam is only offered a call when the dtype has
+ * a kernel AND k and the weight offset are block-aligned ({@code Dispatch.f32io} collapses to
+ * {@code !inPlace}: {@code a}/{@code c} are FP32 by construction). A runtime decline (EBUSY, older
+ * libjam) falls to the next rung. A backend can be switched off with {@code
+ * -Djam.<id>.disabled=true} ({@code native}, {@code vector}, {@code scalar}). With no jam backend
+ * enabled or on the classpath the path is bit-identical to the floor.
  */
 public final class MatMul {
 
@@ -387,7 +387,14 @@ public final class MatMul {
             // except Dispatch's slowDot types and AArch64 Q4_0/Q8_0: their native
             // activation-requant + SDOT GEMV path is more than twice as fast as byte-to-F32 Vector
             // API dots.
-            boolean slowDot = !FAST_VECTOR_JIT && bytePackedDot(dt);
+            // On a JIT that doesn't intrinsify the Vector API (C2), the Java dots run the per-lane
+            // fallback for every byte-quant, not just the K-quants: Q8_0/Q4_0 decode through
+            // native jam at any pool width there too (Ryzen 3700X, 8T, C2, Q8_0 tg32:
+            // Llama-3.2-1B 4.4 -> 22.3, LFM2.5-350M 15.5 -> 76.9 t/s). The x86 thread crossover
+            // below only holds on a fast JIT.
+            boolean slowDot =
+                    !FAST_VECTOR_JIT
+                            && (bytePackedDot(dt) || dt == DataType.Q8_0 || dt == DataType.Q4_0);
             boolean nativeQ4Decode = NATIVE_Q4_DECODE && dt == DataType.Q4_0 && NATIVE != null;
             boolean nativeQ8Decode = NATIVE_Q8_DECODE && dt == DataType.Q8_0 && NATIVE != null;
             boolean nativeMxfp4Decode =

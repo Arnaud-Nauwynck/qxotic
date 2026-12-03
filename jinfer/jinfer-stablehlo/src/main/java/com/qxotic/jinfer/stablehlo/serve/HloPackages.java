@@ -1,0 +1,296 @@
+package com.qxotic.jinfer.stablehlo.serve;
+
+import com.qxotic.format.gguf.GGUF;
+import com.qxotic.jinfer.ContextConfiguration;
+import com.qxotic.jinfer.LanguageModel;
+import com.qxotic.jinfer.kernels.ModelLoader;
+import com.qxotic.jinfer.kernels.Raw;
+import com.qxotic.jinfer.stablehlo.program.ExportedModel;
+import com.qxotic.jinfer.stablehlo.program.ProgramPackage;
+import com.qxotic.jinfer.stablehlo.runtime.GgufWeights;
+import com.qxotic.jinfer.stablehlo.runtime.HloRunner;
+import com.qxotic.jota.memory.MemoryView;
+import com.qxotic.jota.stablehlo.ir.Program;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.net.URISyntaxException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.WritableByteChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Stream;
+
+/**
+ * {@link ProgramPackage}s of loaded models: the cache key of an export, export-or-read in a cache
+ * directory, and a {@link LanguageModel} from a package and a GGUF without the model's Java code.
+ *
+ * <p>The key is the SHA-256 of everything the program depends on:
+ *
+ * <ul>
+ *   <li>the code that produces it: the classes of this module, of the model's port, of {@code
+ *       jinfer-kernels} (RoPE schedules) and of {@code jota-stablehlo} (their jar or class
+ *       directory, hashed once per JVM);
+ *   <li>the GGUF's metadata and tensor table, and the data of its tensors of at most {@link
+ *       #SMALL_TENSOR} bytes (an exporter may read small tensors into constants, e.g. RoPE
+ *       frequency factors; matrices are always program arguments);
+ *   <li>the {@link HloExports.Settings}.
+ * </ul>
+ */
+public final class HloPackages {
+
+    private HloPackages() {}
+
+    private static final System.Logger LOG = System.getLogger(HloPackages.class.getName());
+
+    /** Tensors up to this size are part of the key. */
+    public static final long SMALL_TENSOR = 1 << 20;
+
+    private static final Map<Path, String> CODE = new ConcurrentHashMap<>();
+
+    /** The configuration a packaged model needs: what the manifest records. */
+    public record PackagedConfiguration(int vocabularySize, int maxContextLength)
+            implements ContextConfiguration {}
+
+    /** The cache key of exporting {@code model} (loaded from {@code gguf}) with {@code s}. */
+    public static String key(
+            LanguageModel<?, ?, ?> model,
+            GGUF gguf,
+            Map<String, MemoryView<MemorySegment>> tensors,
+            HloExports.Settings s) {
+        MessageDigest md = sha256();
+        update(md, "jinfer-stablehlo package " + ProgramPackage.FORMAT);
+        for (Class<?> c :
+                List.of(HloPackages.class, model.getClass(), ModelLoader.class, Program.class)) {
+            update(md, codeHash(c));
+        }
+        update(
+                md,
+                "ctx=" + s.contextCapacity() + " rows=" + java.util.Arrays.toString(s.rowCounts()));
+        update(md, "weights=" + s.weights());
+        update(md, "draft=" + s.draftDepth());
+        update(md, "media=" + java.util.Arrays.toString(s.mediaRows()));
+        updateGguf(md, gguf, tensors);
+        return HexFormat.of().formatHex(md.digest());
+    }
+
+    /**
+     * The key of a vision package ({@link HloVision#export}): as {@link #key}, over the mmproj
+     * {@code gguf} and its {@code tensors}, the entries' patch counts and the weight type.
+     */
+    public static String visionKey(
+            GGUF gguf,
+            Map<String, MemoryView<MemorySegment>> tensors,
+            int[] patchCounts,
+            com.qxotic.jota.stablehlo.type.ElementType weightType) {
+        MessageDigest md = sha256();
+        update(md, "jinfer-stablehlo vision package " + ProgramPackage.FORMAT);
+        for (Class<?> c : List.of(HloPackages.class, ModelLoader.class, Program.class)) {
+            update(md, codeHash(c));
+        }
+        update(md, "patches=" + java.util.Arrays.toString(patchCounts));
+        update(md, "weights=" + weightType.mlir());
+        updateGguf(md, gguf, tensors);
+        return HexFormat.of().formatHex(md.digest());
+    }
+
+    /** {@code gguf}'s metadata and tensor table, and the data of its small tensors. */
+    private static void updateGguf(
+            MessageDigest md, GGUF gguf, Map<String, MemoryView<MemorySegment>> tensors) {
+        try {
+            GGUF.write(gguf, new DigestChannel(md));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        for (Map.Entry<String, MemoryView<MemorySegment>> e : new TreeMap<>(tensors).entrySet()) {
+            MemoryView<MemorySegment> v = e.getValue();
+            long bytes = v.shape().size() * v.dataType().byteSize();
+            if (bytes <= SMALL_TENSOR) {
+                update(md, e.getKey());
+                Raw r = Raw.of(v, v.dataType(), e.getKey());
+                md.update(r.vseg().asSlice(r.vbase(), bytes).asByteBuffer());
+            }
+        }
+    }
+
+    /**
+     * The package of {@code model} in {@code cacheDir} ({@code <cacheDir>/<key>}): read if there,
+     * else exported and written there. {@code cacheDir} null: exported, not written.
+     */
+    public static Packaged exportOrRead(
+            LanguageModel<?, ?, ?> model,
+            GGUF gguf,
+            Map<String, MemoryView<MemorySegment>> tensors,
+            HloExports.Settings s,
+            Path cacheDir)
+            throws IOException {
+        String key = key(model, gguf, tensors, s);
+        Path dir = cacheDir == null ? null : cacheDir.resolve(key);
+        if (dir != null && ProgramPackage.exists(dir)) {
+            try {
+                ProgramPackage p = ProgramPackage.read(dir);
+                if (p.key().equals(key)) {
+                    return new Packaged(p, dir, true);
+                }
+            } catch (IOException | RuntimeException unreadable) { // e.g. another format: export
+                LOG.log(
+                        System.Logger.Level.WARNING,
+                        "unreadable StableHLO package {0}, exporting: {1}",
+                        dir,
+                        unreadable.toString());
+            }
+            ExportedModel exported = HloExports.export(model, gguf, tensors, s);
+            return new Packaged(packageOf(key, model, exported), null, false); // not rewritten
+        }
+        ProgramPackage p = packageOf(key, model, HloExports.export(model, gguf, tensors, s));
+        if (dir != null) {
+            p.write(dir);
+        }
+        return new Packaged(p, dir, false);
+    }
+
+    /**
+     * The package of {@code model} exported with {@code s}, not written: the one {@link
+     * #exportOrRead} would write into its cache, key included ({@code HloExportTool} writes it
+     * under a name of its choosing).
+     */
+    public static ProgramPackage export(
+            LanguageModel<?, ?, ?> model,
+            GGUF gguf,
+            Map<String, MemoryView<MemorySegment>> tensors,
+            HloExports.Settings s) {
+        return packageOf(
+                key(model, gguf, tensors, s), model, HloExports.export(model, gguf, tensors, s));
+    }
+
+    private static ProgramPackage packageOf(
+            String key, LanguageModel<?, ?, ?> model, ExportedModel exported) {
+        return new ProgramPackage(
+                key,
+                exported,
+                model.configuration().vocabularySize(),
+                model.configuration().maxContextLength(),
+                GgufWeights.TIED_OUTPUT,
+                HloExports.checkpoints(model, exported));
+    }
+
+    /**
+     * A package, its directory (null when not in the cache) and whether it was read from there. An
+     * unreadable package in the cache (another format) is left alone: the model is exported and not
+     * written.
+     */
+    public record Packaged(ProgramPackage pkg, Path dir, boolean cached) {}
+
+    /**
+     * A language model running the package {@code pkg} on {@code runner} ({@link
+     * HloModelProvider#open}), with the weights read from {@code tensors} (the GGUF's) bound to it.
+     * No model code is involved: tokenization and chat formatting are the caller's.
+     */
+    public static HloLanguageModel<PackagedConfiguration> model(
+            ProgramPackage pkg, Map<String, MemoryView<MemorySegment>> tensors, HloRunner runner) {
+        runner.bindWeights(GgufWeights.of(tensors, pkg.weightFallbacks()));
+        return new HloLanguageModel<>(
+                new PackagedConfiguration(pkg.vocabularySize(), pkg.maxContextLength()),
+                pkg.model(),
+                runner,
+                pkg.checkpoints().orElse(null));
+    }
+
+    /**
+     * Opens the package in {@code dir} on {@code backend} ({@code xla}, {@code iree}, {@code
+     * interpreter}) with the weights of the GGUF file {@code gguf}, mapped for {@code arena}'s
+     * lifetime; the runner is closed with {@code arena}.
+     */
+    public static HloLanguageModel<PackagedConfiguration> open(
+            Path dir, Path gguf, String backend, Arena arena) throws IOException {
+        ProgramPackage pkg = ProgramPackage.read(dir);
+        Map<String, MemoryView<MemorySegment>> tensors;
+        try (FileChannel channel = FileChannel.open(gguf, StandardOpenOption.READ)) {
+            GGUF g = ModelLoader.readGguf(channel, gguf.getFileName().toString());
+            tensors = ModelLoader.loadTensors(channel, g, arena);
+        }
+        HloRunner runner = HloModelProvider.open(backend, pkg.model(), dir);
+        try {
+            HloLanguageModel<PackagedConfiguration> m = model(pkg, tensors, runner);
+            MemorySegment.NULL.reinterpret(arena, ignored -> runner.close());
+            m.keepAlive(arena); // the runner closes with it: see keepAlive
+            return m;
+        } catch (RuntimeException | Error e) {
+            runner.close();
+            throw e;
+        }
+    }
+
+    /** SHA-256 of the jar or class directory {@code c} was loaded from. */
+    static String codeHash(Class<?> c) {
+        Path location;
+        try {
+            location = Path.of(c.getProtectionDomain().getCodeSource().getLocation().toURI());
+        } catch (URISyntaxException | NullPointerException e) {
+            return "class " + c.getName(); // no code source (e.g. a JDK class): name only
+        }
+        return CODE.computeIfAbsent(location, HloPackages::hashTree);
+    }
+
+    private static String hashTree(Path location) {
+        MessageDigest md = sha256();
+        try {
+            if (Files.isDirectory(location)) {
+                try (Stream<Path> walk = Files.walk(location)) {
+                    for (Path p : walk.filter(Files::isRegularFile).sorted().toList()) {
+                        update(md, location.relativize(p).toString());
+                        md.update(Files.readAllBytes(p));
+                    }
+                }
+            } else {
+                md.update(Files.readAllBytes(location));
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return HexFormat.of().formatHex(md.digest());
+    }
+
+    private static void update(MessageDigest md, String s) {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        md.update(ByteBuffer.allocate(4).putInt(b.length).flip());
+        md.update(b);
+    }
+
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** A channel feeding a digest. */
+    private record DigestChannel(MessageDigest md) implements WritableByteChannel {
+        @Override
+        public int write(ByteBuffer src) {
+            int n = src.remaining();
+            md.update(src);
+            return n;
+        }
+
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+
+        @Override
+        public void close() {}
+    }
+}

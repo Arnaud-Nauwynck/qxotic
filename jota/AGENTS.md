@@ -17,7 +17,9 @@ Only `jota-core` and `jota-memory` are published to Maven Central at 0.4.0; `jot
 | `jota-memory` | the memory abstraction: domains, memories, views, access, bulk operations; backends on heap arrays, ByteBuffer, Unsafe and MemorySegment |
 | `jota-tensor` | tensors, tracing, the TIR and LIR intermediate representations, scheduling, the native library loader |
 | `jota-stablehlo` | StableHLO model, MLIR text and bytecode readers/writers, portable artifacts (VHLO), StableHLO ⇄ TIR conversion, a CLI (`StableHloTool`); see `jota-stablehlo/README.md`, design and remaining work in `TODO-parity-TIR-StableHLO.md` |
+| `jota-distributed-api`, `jota-distributed` | pipeline parallelism without TIR changes: a model as segments of steps, a planner that cuts layers over the ranks of a ring from their memory, in-process and TCP transports, topology from properties, environment or a Kubernetes StatefulSet; see `jota-distributed/README.md` |
 | `jota-backend-panama` | the always-on Java backend; the one the default test run exercises |
+| `jota-backend-isolated` | runs native code in a supervised child JVM so a crash fails calls instead of killing the JVM; the `isolated` device ships graphs as StableHLO to a target backend in the child (`-Pisolated` runs the testkit through it); see `jota-backend-isolated/README.md` |
 | `jota-backend-c`, `-cuda`, `-hip`, `-metal`, `-opencl`, `-mojo` | native and GPU backends, each behind a profile of the same name (`-Pc`, `-Pcuda`, `-Phip`, `-Pmetal`, `-Popencl`, `-Pmojo`, or `-Pall`) |
 
 `com.qxotic.jota.impl` is internal: it is not exported by the module descriptor and is not documented.

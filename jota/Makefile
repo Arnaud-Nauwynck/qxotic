@@ -10,7 +10,8 @@ MAVEN ?= mvn
 # Extra flags for every Maven invocation, e.g. `make test MAVEN_FLAGS=-o` for offline builds.
 MAVEN_FLAGS ?=
 
-MVN = $(MAVEN) $(MAVEN_FLAGS) -f $(abspath $(dir $(lastword $(MAKEFILE_LIST))))/pom.xml
+JOTA_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+MVN = $(MAVEN) $(MAVEN_FLAGS) -f $(JOTA_DIR)/pom.xml
 
 default: help
 
@@ -27,6 +28,10 @@ package: ## Build every jota artifact, skipping tests
 test: ## Full suite: core, memory + tensor suite on the always-on Java backend (GPU: MAVEN_FLAGS=-Pall)
 	$(MVN) test
 
+test-xla: ## jota-backend-xla + the tensor suite on the xla device, pinned XLA CPU plugin (downloaded once; Linux)
+	$(MVN) -pl jota-backend-xla -am install -DskipTests
+	$(MVN) -pl jota-backend-xla test -Pxla -Dstablehlo.repo= -Djota.xla.plugin="$$($(JOTA_DIR)/jota-backend-xla/tools/fetch-cpu-plugin.sh)"
+
 ##@ Tidy
 
 clean: ## Wipe the subtree's build output
@@ -38,4 +43,4 @@ help: ## Show this help
 		NF >= 2 && $$1 ~ /^[a-zA-Z_-]+:/ { t = $$1; sub(/:.*/, "", t); \
 			printf "  \033[36m%-10s\033[0m %s\n", t, $$2 }' $(MAKEFILE_LIST)
 
-.PHONY: default help compile package test clean
+.PHONY: default help compile package test test-xla clean

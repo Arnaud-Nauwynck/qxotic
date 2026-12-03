@@ -3,6 +3,7 @@ package com.qxotic.jinfer.stablehlo.nn;
 import com.qxotic.jinfer.stablehlo.build.HloBuilder;
 import com.qxotic.jota.stablehlo.ir.Value;
 import com.qxotic.jota.stablehlo.type.FloatType;
+import com.qxotic.jota.stablehlo.type.TensorType;
 
 /**
  * Mixture of experts with softmax routing. Mirrors {@code Moe.softmaxSelectTopK} (softmax, top-k,
@@ -67,19 +68,246 @@ public final class Moe {
     }
 
     /**
+     * Sigmoid routing with a selection-only bias ({@code Laguna}, DeepSeek-V3 style): {@code p =
+     * sigmoid(x · routerᵀ)}, the top {@code k} experts of {@code p + selectionBias} (ties to the
+     * lower index), their weights taken from {@code p} (not biased) and renormalized to sum 1
+     * ({@code Moe.selectTopK(selection, weights, …)} + {@code Moe.normalizeTopP}).
+     */
+    public static Routing routeSigmoid(
+            HloBuilder b, Value x, Value router, Value selectionBias, int k) {
+        return routeProbs(b, b.logistic(Linear.apply(b, x, router)), selectionBias, k);
+    }
+
+    /**
+     * Top-k of gating probabilities {@code probs [T, E]} (softmax or sigmoid of the router logits),
+     * chosen on {@code probs + selectionBias} ({@code [E]}, {@code null} for none; ties to the
+     * lower index), weighted by the unbiased {@code probs}, renormalized to sum 1 ({@code
+     * Moe.selectTopK(selection, weights, …)} + {@code Moe.normalizeTopP}).
+     */
+    public static Routing routeProbs(HloBuilder b, Value probs, Value selectionBias, int k) {
+        Routing r = selectProbs(b, probs, selectionBias, k);
+        Value w = r.weights();
+        Value sum = b.broadcastInDim(b.reduceSum(w, 1), new long[] {0}, HloBuilder.dims(w));
+        return new Routing(b.div(w, sum), r.experts());
+    }
+
+    /**
+     * {@link #routeProbs} without the renormalization: the selected experts' unbiased {@code
+     * probs}, as {@code Moe.selectTopK(selection, weights, …)} leaves them.
+     */
+    public static Routing selectProbs(HloBuilder b, Value probs, Value selectionBias, int k) {
+        if (selectionBias == null) {
+            HloBuilder.TopK top = b.topK(probs, k);
+            return new Routing(top.values(), top.indices());
+        }
+        long[] pd = HloBuilder.dims(probs);
+        long rows = pd[0], experts = pd[1];
+        Value selection =
+                b.add(
+                        probs,
+                        b.broadcastInDim(
+                                b.convert(selectionBias, FloatType.F32), new long[] {1}, pd));
+        HloBuilder.TopK top = b.topK(selection, k);
+        return new Routing(pick(b, probs, top.indices()), top.indices());
+    }
+
+    /**
+     * {@code probs[t, experts[t, j]]}: {@code probs [T, E]}, {@code experts [T, K]} → {@code [T,
+     * K]}.
+     */
+    private static Value pick(HloBuilder b, Value probs, Value experts) {
+        long[] pd = HloBuilder.dims(probs);
+        long k = HloBuilder.dims(experts)[1];
+        long[] tke = {pd[0], k, pd[1]};
+        Value hit =
+                b.compare(
+                        HloBuilder.Cmp.EQ,
+                        b.broadcastInDim(experts, new long[] {0, 1}, tke),
+                        b.iota(HloBuilder.type(experts).elementType(), 2, tke));
+        Value p = b.broadcastInDim(probs, new long[] {0, 2}, tke);
+        return b.reduceSum(b.select(hit, p, b.splatLike(p, 0)), 2);
+    }
+
+    /**
+     * Grouped top-k ({@code Moe.selectTopKGrouped}, DeepSeek-V3 / BailingMoE3): the {@code E}
+     * experts form {@code groups} contiguous groups; a group scores the sum of its two largest
+     * {@code probs + selectionBias}; the {@code groupsUsed} best groups (ties to the lower index)
+     * stay, and the top {@code k} experts of {@code probs + selectionBias} inside them are chosen
+     * (ties to the lower index), weighted by the unbiased {@code probs}, not renormalized. {@code
+     * selectionBias [E]}, {@code null}: none.
+     */
+    public static Routing selectGrouped(
+            HloBuilder b, Value probs, Value selectionBias, int k, int groups, int groupsUsed) {
+        long[] pd = HloBuilder.dims(probs);
+        long rows = pd[0], experts = pd[1], per = experts / groups;
+        if (experts % groups != 0 || groupsUsed < 1 || groupsUsed > groups) {
+            throw new IllegalArgumentException(
+                    experts + " experts in " + groups + " groups, " + groupsUsed + " used");
+        }
+        Value sel =
+                selectionBias == null
+                        ? probs
+                        : b.add(
+                                probs,
+                                b.broadcastInDim(
+                                        b.convert(selectionBias, FloatType.F32),
+                                        new long[] {1},
+                                        pd));
+        Value score;
+        if (per >= 2) {
+            Value top2 = b.topK(b.reshape(sel, rows, groups, per), 2).values();
+            Value first = b.reshape(b.sliceAxis(top2, 2, 0, 1), rows, groups);
+            Value second = b.reshape(b.sliceAxis(top2, 2, 1, 2), rows, groups);
+            score = b.add(first, second);
+        } else { // the kernel's runner-up stays −∞: every group scores −∞, the lowest win
+            score =
+                    b.constant(
+                            TensorType.of(FloatType.F32, rows, groups), Double.NEGATIVE_INFINITY);
+        }
+        Value chosen = b.topK(score, groupsUsed).indices(); // [T, Gu]
+        long[] tug = {rows, groupsUsed, groups};
+        Value hit =
+                b.compare(
+                        HloBuilder.Cmp.EQ,
+                        b.broadcastInDim(chosen, new long[] {0, 1}, tug),
+                        b.iota(HloBuilder.type(chosen).elementType(), 2, tug));
+        TensorType f = TensorType.of(FloatType.F32, tug);
+        Value kept = b.reduceMax(b.select(hit, b.constant(f, 1), b.constant(f, 0)), 1); // [T, G]
+        Value keep =
+                b.compare(
+                        HloBuilder.Cmp.GT,
+                        b.reshape(
+                                b.broadcastInDim(kept, new long[] {0, 1}, rows, groups, per),
+                                rows,
+                                experts),
+                        b.splatLike(sel, 0));
+        Value masked = b.select(keep, sel, b.splatLike(sel, Double.NEGATIVE_INFINITY));
+        Value idx = b.topK(masked, k).indices();
+        return new Routing(pick(b, probs, idx), idx);
+    }
+
+    /**
+     * gpt-oss routing: the {@code k} largest of {@code logits [T, E]} (ties to the lower index),
+     * weights the softmax over those {@code k} logits ({@code Moe.selectTopK} on raw logits, then a
+     * softmax of the selected ones).
+     */
+    public static Routing routeTopKSoftmax(HloBuilder b, Value logits, int k) {
+        HloBuilder.TopK top = b.topK(logits, k);
+        return new Routing(softmax(b, top.values()), top.indices());
+    }
+
+    /** The gated activation of an expert's FFN: {@code h = act(gate · x, up · x)}. */
+    @FunctionalInterface
+    public interface Gated {
+        Value apply(HloBuilder b, Value gate, Value up);
+    }
+
+    /**
+     * Ungated experts ({@code gate == null} in {@link #experts}): {@code max(0, u)²}, Nemotron-H's
+     * {@code Activations.reluSqr} on the up projection ({@code g} is {@code null}).
+     */
+    public static final Gated RELU_SQR =
+            (b, g, u) -> {
+                Value r = b.max(u, b.splatLike(u, 0));
+                return b.mul(r, r);
+            };
+
+    /** {@code gelu(g) · u} ({@code Activations.geluMultiply}, Gemma 4's experts). */
+    public static final Gated GEGLU = Activations::geluMultiply;
+
+    /** {@code silu(g) · u} ({@code Activations.siluMultiplyRows}). */
+    public static final Gated SWIGLU = (b, g, u) -> b.mul(b.silu(g), u);
+
+    /**
+     * {@code silu(min(g, c)) · clamp(u, −c, c)}: Maple's experts ({@code Ops.clampInPlace(gate, −∞,
+     * c)}, {@code Ops.clampInPlace(up, −c, c)}, then SwiGLU).
+     */
+    public static Gated clampedSwiglu(float c) {
+        return (b, g, u) -> {
+            Value hi = b.splatLike(g, c);
+            Value gc = b.min(g, hi);
+            Value uc = b.min(b.max(u, b.splatLike(u, -c)), hi);
+            return b.mul(b.silu(gc), uc);
+        };
+    }
+
+    /**
+     * {@code min(silu(g), c) · clamp(u, −c, c)}: BailingMoE3's clamped SwiGLU ({@code
+     * Ops.siluInPlace}, then {@code Ops.clampInPlace(gate, −∞, c)} and {@code clampInPlace(up, −c,
+     * c)}): the clamp follows the SiLU, unlike {@link #clampedSwiglu}.
+     */
+    public static Gated siluClamped(float c) {
+        return (b, g, u) -> {
+            Value hi = b.splatLike(g, c);
+            Value uc = b.min(b.max(u, b.splatLike(u, -c)), hi);
+            return b.mul(b.min(b.silu(g), hi), uc);
+        };
+    }
+
+    /**
+     * gpt-oss's experts ({@code Activations.clampedSwigluMultiply}): {@code x = min(g, limit)},
+     * {@code y = clamp(u, −limit, limit)}, {@code x · sigmoid(1.702 x) · (y + 1)}, the sigmoid
+     * written as the kernel does, {@code 0.5 (1 + tanh(0.851 x))}.
+     */
+    public static Gated swigluOss(float limit) {
+        return (b, g, u) -> {
+            Value x = b.min(g, b.splatLike(g, limit));
+            Value y = b.min(b.max(u, b.splatLike(u, -limit)), b.splatLike(u, limit));
+            Value sig = b.mulScalar(b.addScalar(b.tanh(b.mulScalar(x, 0.851f)), 1.0), 0.5f);
+            return b.mul(b.mul(x, sig), b.addScalar(y, 1.0));
+        };
+    }
+
+    /**
+     * Per-expert biases added to the gate, up and down projections ({@code gate, up [E, Fe]},
+     * {@code down [E, D]}), as gpt-oss's {@code Ops.addRowBiasInPlace} on each expert's rows.
+     */
+    public record Biases(Value gate, Value up, Value down) {}
+
+    /**
      * {@code Σ_k weights[t,k] · swiglu_{experts[t,k]}(x[t])} for {@code x [T, D]} → {@code [T, D]}.
      */
     public static Value experts(
             HloBuilder b, Impl impl, Value x, Routing r, Value gate, Value up, Value down) {
+        return experts(b, impl, x, r, gate, up, down, SWIGLU);
+    }
+
+    /** {@link #experts} with another gated activation. */
+    public static Value experts(
+            HloBuilder b,
+            Impl impl,
+            Value x,
+            Routing r,
+            Value gate,
+            Value up,
+            Value down,
+            Gated act) {
+        return experts(b, impl, x, r, gate, up, down, act, null);
+    }
+
+    /**
+     * {@link #experts} with per-expert {@code biases} ({@code null}: none). {@code gate == null}:
+     * ungated experts, {@code act} receives a {@code null} gate (e.g. {@link #RELU_SQR}).
+     */
+    public static Value experts(
+            HloBuilder b,
+            Impl impl,
+            Value x,
+            Routing r,
+            Value gate,
+            Value up,
+            Value down,
+            Gated act,
+            Biases biases) {
         long[] xd = HloBuilder.dims(x);
         long[] rd = HloBuilder.dims(r.experts());
-        long rows = xd[0], dim = xd[1], k = rd[1], experts = HloBuilder.dims(gate)[0];
+        long rows = xd[0], dim = xd[1], k = rd[1], experts = HloBuilder.dims(up)[0];
         if (impl == Impl.AUTO) {
             impl = rows * k < experts ? Impl.GATHER : Impl.DENSE;
         }
         return impl == Impl.GATHER
-                ? gathered(b, x, r, gate, up, down, rows, dim, k)
-                : dense(b, x, r, gate, up, down, experts);
+                ? gathered(b, x, r, gate, up, down, rows, dim, k, act, biases)
+                : dense(b, x, r, gate, up, down, experts, act, biases);
     }
 
     private static Value gathered(
@@ -91,26 +319,37 @@ public final class Moe {
             Value down,
             long rows,
             long dim,
-            long k) {
+            long k,
+            Gated act,
+            Biases biases) {
         Value idx = b.reshape(r.experts(), rows * k);
         // one row per route: [T·K, D]
         Value xk = b.reshape(b.broadcastInDim(x, new long[] {0, 2}, rows, k, dim), rows * k, dim);
         long[] batch = {0};
         Value g =
-                b.dotGeneral(
-                        xk,
-                        f32(b, b.take(gate, idx)),
-                        batch,
-                        batch,
-                        new long[] {1},
-                        new long[] {2});
+                gate == null
+                        ? null
+                        : b.dotGeneral(
+                                xk,
+                                f32(b, b.take(gate, idx)),
+                                batch,
+                                batch,
+                                new long[] {1},
+                                new long[] {2});
         Value u =
                 b.dotGeneral(
                         xk, f32(b, b.take(up, idx)), batch, batch, new long[] {1}, new long[] {2});
-        Value h = b.mul(b.silu(g), u); // [T·K, Fe]
+        if (biases != null) {
+            g = b.add(g, f32(b, b.take(biases.gate(), idx)));
+            u = b.add(u, f32(b, b.take(biases.up(), idx)));
+        }
+        Value h = act.apply(b, g, u); // [T·K, Fe]
         Value o =
                 b.dotGeneral(
                         h, f32(b, b.take(down, idx)), batch, batch, new long[] {1}, new long[] {2});
+        if (biases != null) {
+            o = b.add(o, f32(b, b.take(biases.down(), idx)));
+        }
         // Σ_k w[t,k] · o[t,k,:]
         return b.dotGeneral(
                 r.weights(),
@@ -122,7 +361,15 @@ public final class Moe {
     }
 
     private static Value dense(
-            HloBuilder b, Value x, Routing r, Value gate, Value up, Value down, long experts) {
+            HloBuilder b,
+            Value x,
+            Routing r,
+            Value gate,
+            Value up,
+            Value down,
+            long experts,
+            Gated act,
+            Biases biases) {
         long[] rd = HloBuilder.dims(r.experts());
         long rows = rd[0], k = rd[1];
         // combine[t,e] = Σ_k (experts[t,k] == e) · weights[t,k]
@@ -135,9 +382,17 @@ public final class Moe {
         Value w = b.broadcastInDim(r.weights(), new long[] {0, 1}, tke);
         Value combine = b.reduceSum(b.select(hit, w, b.splatLike(w, 0)), 1); // [T, E]
         long[] none = {};
-        Value g = b.dotGeneral(x, f32(b, gate), none, none, new long[] {1}, new long[] {2});
+        Value g =
+                gate == null
+                        ? null
+                        : b.dotGeneral(x, f32(b, gate), none, none, new long[] {1}, new long[] {2});
         Value u = b.dotGeneral(x, f32(b, up), none, none, new long[] {1}, new long[] {2});
-        Value h = b.mul(b.silu(g), u); // [T, E, Fe]
+        if (biases != null) {
+            long[] gd = HloBuilder.dims(u);
+            g = b.add(g, b.broadcastInDim(f32(b, biases.gate()), new long[] {1, 2}, gd));
+            u = b.add(u, b.broadcastInDim(f32(b, biases.up()), new long[] {1, 2}, gd));
+        }
+        Value h = act.apply(b, g, u); // [T, E, Fe]
         Value o =
                 b.dotGeneral(
                         h,
@@ -146,6 +401,13 @@ public final class Moe {
                         new long[] {0},
                         new long[] {2},
                         new long[] {2});
+        if (biases != null) {
+            o =
+                    b.add(
+                            o,
+                            b.broadcastInDim(
+                                    f32(b, biases.down()), new long[] {0, 2}, HloBuilder.dims(o)));
+        }
         // o [E, T, D]; Σ_e combine[t,e] · o[e,t,:]
         return b.dotGeneral(
                 combine, o, new long[] {0}, new long[] {1}, new long[] {1}, new long[] {0});

@@ -547,7 +547,8 @@ final class TensorFactory {
         } else if (dataType == DataType.BOOL || dataType.isIntegral()) {
             rawBits = value.longValue();
         } else if (dataType == DataType.FP16 || dataType == DataType.BF16) {
-            rawBits = Float.floatToIntBits(value.floatValue());
+            // the type's own 16 bits, as everywhere else a ScalarConstant is read (not f32 bits)
+            rawBits = ConstantComputation.toBits(value, dataType);
         } else {
             throw new IllegalArgumentException("Unsupported data type: " + dataType);
         }

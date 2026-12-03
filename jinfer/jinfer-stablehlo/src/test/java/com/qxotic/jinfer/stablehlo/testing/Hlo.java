@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.qxotic.jinfer.Views;
+import com.qxotic.jinfer.stablehlo.program.ProgramPackage;
 import com.qxotic.jota.memory.MemoryAllocator;
 import com.qxotic.jota.memory.MemoryView;
 import com.qxotic.jota.stablehlo.attr.DenseElementsAttr;
@@ -118,6 +119,12 @@ public final class Hlo {
                     StructuralEquality.diff(p, PortableArtifact.deserialize(artifact)),
                     "portable artifact " + v);
         }
+        assertEquals(
+                ProgramPackage.OLDEST_TARGET,
+                ProgramPackage.target(p),
+                "a package of this program reads on StableHLO "
+                        + ProgramPackage.OLDEST_TARGET
+                        + " (jaxlib 0.12.1 reads up to 1.25.3)");
     }
 
     // ------------------------------------------------------------ kernel side

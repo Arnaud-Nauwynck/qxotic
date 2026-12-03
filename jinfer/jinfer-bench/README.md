@@ -63,6 +63,15 @@ The header lists the version, the compiler, the jam backends that loaded (in the
 `t/s` is the mean and standard deviation of tokens per second over the timed repetitions.
 `n/a` means the model does not have the capability, or the measurement was not requested.
 Warm-up progress goes to stderr and the tables go to stdout, so `> results.md` captures only the tables.
+`--json <file>` also writes the run as one JSON document (schema `jinfer-bench/1`, described in `BenchJson`).
+It holds every timed repetition, the warm-up pass count, the model load time, the class that ran the model, peak RSS, the capability metrics as numbers, and the `jinfer.*`, `jam.*` and `jota.*` settings in effect.
+The file is rewritten after each model, so a run that fails later keeps the models already measured.
+Each test also records its warm-up samples and `warmup_settled`: false when throughput never settled within 3% over 3 passes (at most 30), which means the machine was too noisy for the number.
+
+Nothing is measured cold.
+The capability metrics run `--cap-warmup` unrecorded rounds (default 2), then `--cap-reps` recorded rounds (default 3), and report the median; every round uses its own prompt, so no round hits another's cache.
+`--check N` adds a correctness record to the JSON: N greedy tokens after a fixed text, recorded on the last of `--check-warmup` + 1 identical runs (default 3 warm-up runs), with the top-5 logits per step and the full logits after the prompt.
+Comparing two backends' records shows whether they compute the same model.
 
 ## What the numbers are
 

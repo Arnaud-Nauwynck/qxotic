@@ -31,6 +31,18 @@ public final class Quant {
         F16(1, 2),
         BF16(1, 2),
         Q8_0(32, 34),
+        Q4_0(32, 18),
+        Q4_1(32, 20),
+        Q5_0(32, 22),
+        Q5_1(32, 24),
+        MXFP4(32, 17),
+        NVFP4(64, 36),
+        Q1_0(128, 18),
+        Q2_0(64, 18),
+        PQ2_0(128, 34),
+        PTQ1_0(128, 28),
+        TQ1_0(256, 54),
+        TQ2_0(256, 66),
         Q4_K(256, 144),
         Q5_K(256, 176),
         Q6_K(256, 210);
@@ -57,23 +69,37 @@ public final class Quant {
 
         /** The format matching a jinfer / GGUF data type, if this class decodes it. */
         public static Optional<Format> of(DataType t) {
-            Format f =
-                    t == DataType.FP32
-                            ? F32
-                            : t == DataType.FP16
-                                    ? F16
-                                    : t == DataType.BF16
-                                            ? BF16
-                                            : t == DataType.Q8_0
-                                                    ? Q8_0
-                                                    : t == DataType.Q4_K
-                                                            ? Q4_K
-                                                            : t == DataType.Q5_K
-                                                                    ? Q5_K
-                                                                    : t == DataType.Q6_K
-                                                                            ? Q6_K
-                                                                            : null;
-            return Optional.ofNullable(f);
+            for (Format f : values()) {
+                if (f.dataType().equals(t)) {
+                    return Optional.of(f);
+                }
+            }
+            return Optional.empty();
+        }
+
+        /** The jota / GGUF data type of this format. */
+        public DataType dataType() {
+            return switch (this) {
+                case F32 -> DataType.FP32;
+                case F16 -> DataType.FP16;
+                case BF16 -> DataType.BF16;
+                case Q8_0 -> DataType.Q8_0;
+                case Q4_0 -> DataType.Q4_0;
+                case Q4_1 -> DataType.Q4_1;
+                case Q5_0 -> DataType.Q5_0;
+                case Q5_1 -> DataType.Q5_1;
+                case MXFP4 -> DataType.MXFP4;
+                case NVFP4 -> DataType.NVFP4;
+                case Q1_0 -> DataType.Q1_0;
+                case Q2_0 -> DataType.Q2_0;
+                case PQ2_0 -> DataType.PQ2_0;
+                case PTQ1_0 -> DataType.PTQ1_0;
+                case TQ1_0 -> DataType.TQ1_0;
+                case TQ2_0 -> DataType.TQ2_0;
+                case Q4_K -> DataType.Q4_K;
+                case Q5_K -> DataType.Q5_K;
+                case Q6_K -> DataType.Q6_K;
+            };
         }
 
         /** The float format of an element type (f32 / f16 / bf16). */
@@ -135,13 +161,25 @@ public final class Quant {
     }
 
     /**
-     * The shape of one decoded block, row-major in element order: {@code Q8_0 [32]}, {@code Q4_K /
-     * Q5_K [4 groups, 2 halves, 32]}, {@code Q6_K [2 halves, 2, 2, 2, 16]} (element {@code 128h +
-     * 64a + 32b + 16c + e}); the scale of an element is constant along the last axis.
+     * The shape of one decoded block, row-major in element order: {@code Q8_0 [32]}, {@code Q4_0 /
+     * Q4_1 / Q5_0 / Q5_1 / MXFP4 [2 halves, 16]} (element {@code 16h + j}: low or high nibble of
+     * byte {@code j}), {@code NVFP4 [4 sub-blocks, 2 halves, 8]}, {@code Q4_K / Q5_K [4 groups, 2
+     * halves, 32]}, {@code Q6_K [2 halves, 2, 2, 2, 16]} (element {@code 128h + 64a + 32b + 16c +
+     * e}), {@code Q1_0 [16 bytes, 8 bits]}, {@code Q2_0 / PQ2_0 [qk/4 bytes, 4 codes]}, {@code
+     * TQ2_0 [2 halves, 4 codes, 32]}, {@code PTQ1_0 [128]} and {@code TQ1_0 [256]} (their base-3
+     * stages are concatenated); the scale of an element is constant along the last axis.
      */
     public static long[] blockShape(Format f) {
         return switch (f) {
             case Q8_0 -> new long[] {32};
+            case Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 -> new long[] {2, 16};
+            case NVFP4 -> new long[] {4, 2, 8};
+            case Q1_0 -> new long[] {16, 8};
+            case Q2_0 -> new long[] {16, 4};
+            case PQ2_0 -> new long[] {32, 4};
+            case TQ2_0 -> new long[] {2, 4, 32};
+            case PTQ1_0 -> new long[] {128};
+            case TQ1_0 -> new long[] {256};
             case Q4_K, Q5_K -> new long[] {4, 2, 32};
             case Q6_K -> new long[] {2, 2, 2, 2, 16};
             default -> new long[] {1};
@@ -157,6 +195,20 @@ public final class Quant {
         long[] lead = Arrays.copyOf(HloBuilder.dims(stored), HloBuilder.dims(stored).length - 1);
         return switch (f) {
             case Q8_0 -> q8_0(b, stored, lead);
+            case Q4_0 -> q4_0(b, stored, lead);
+            case Q4_1 -> q4_1(b, stored, lead);
+            case Q5_0 -> q5_0(b, stored, lead);
+            case Q5_1 -> q5_1(b, stored, lead);
+            case MXFP4 -> mxfp4(b, stored, lead);
+            case NVFP4 -> nvfp4(b, stored, lead);
+            case Q1_0 -> q1_0(b, stored, lead);
+            case Q2_0 -> q2(b, stored, lead, 64);
+            case PQ2_0 -> q2(b, stored, lead, 128);
+            case PTQ1_0 ->
+                    ternary(b, stored, lead, 26, new int[][] {{0, 16, 5}, {16, 8, 5}, {24, 2, 4}});
+            case TQ1_0 ->
+                    ternary(b, stored, lead, 52, new int[][] {{0, 32, 5}, {32, 16, 5}, {48, 4, 4}});
+            case TQ2_0 -> tq2_0(b, stored, lead);
             case Q4_K -> q4_k(b, stored, lead);
             case Q5_K -> q5_k(b, stored, lead);
             case Q6_K -> q6_k(b, stored, lead);
@@ -173,6 +225,224 @@ public final class Quant {
         Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
         Value q = b.convert(bytes(b, raw, 2, 34), FloatType.F32);
         return b.mul(q, expand(b, d, dims(lead, 32)));
+    }
+
+    // Legacy 32-element blocks ({@code MatMul.getQ4_0 / getQ4_1 / getQ5_0 / getQ5_1}): element
+    // (half, j) is the low (half = 0) or high nibble of qs[j]; Q5's fifth bit is bit 16·half + j of
+    // the little-endian u32 qh.
+
+    /** {@code [L..., nb, 18]}: f16 d, qs[16]; v = (q − 8)·d. */
+    private static Value q4_0(HloBuilder b, Value raw, long[] lead) {
+        Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
+        long[] es = dims(lead, 2, 16);
+        Value q = b.sub(halves(b, bytes(b, raw, 2, 18), lead), i32(b, es, 8));
+        return b.mul(b.convert(q, FloatType.F32), expand(b, d, es));
+    }
+
+    /** {@code [L..., nb, 20]}: f16 d, f16 m, qs[16]; v = d·q + m. */
+    private static Value q4_1(HloBuilder b, Value raw, long[] lead) {
+        Value[] dm =
+                b.optimizationBarrier(f16(b, raw, 0, lead), f16(b, raw, 2, lead))
+                        .toArray(Value[]::new);
+        long[] es = dims(lead, 2, 16);
+        Value q = b.convert(halves(b, bytes(b, raw, 4, 20), lead), FloatType.F32);
+        return b.add(b.mul(expand(b, dm[0], es), q), expand(b, dm[1], es));
+    }
+
+    /** {@code [L..., nb, 22]}: f16 d, u32 qh, qs[16]; v = ((q | h<<4) − 16)·d. */
+    private static Value q5_0(HloBuilder b, Value raw, long[] lead) {
+        Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
+        long[] es = dims(lead, 2, 16);
+        Value q = fifthBit(b, raw, 2, halves(b, bytes(b, raw, 6, 22), lead), lead);
+        return b.mul(b.convert(b.sub(q, i32(b, es, 16)), FloatType.F32), expand(b, d, es));
+    }
+
+    /** {@code [L..., nb, 24]}: f16 d, f16 m, u32 qh, qs[16]; v = (q | h<<4)·d + m. */
+    private static Value q5_1(HloBuilder b, Value raw, long[] lead) {
+        Value[] dm =
+                b.optimizationBarrier(f16(b, raw, 0, lead), f16(b, raw, 2, lead))
+                        .toArray(Value[]::new);
+        long[] es = dims(lead, 2, 16);
+        Value q = fifthBit(b, raw, 4, halves(b, bytes(b, raw, 8, 24), lead), lead);
+        return b.add(
+                b.mul(b.convert(q, FloatType.F32), expand(b, dm[0], es)), expand(b, dm[1], es));
+    }
+
+    /**
+     * {@code [L..., nb, 17]}: E8M0 exponent e, qs[16] of E2M1 codes; v = value(code)·2^(e−128) with
+     * {@code Convert.dequantMxfp4}'s scale bits ({@code e < 2}: subnormal {@code 0x200000 << e},
+     * else {@code (e − 1) << 23}).
+     */
+    private static Value mxfp4(HloBuilder b, Value raw, long[] lead) {
+        Value e = b.reshape(u8(b, bytes(b, raw, 0, 1)), lead);
+        Value bits =
+                b.select(
+                        b.compare(HloBuilder.Cmp.LT, e, b.splatLike(e, 2)),
+                        b.shiftLeft(b.splatLike(e, 0x00200000), e),
+                        b.shiftLeft(b.sub(e, b.splatLike(e, 1)), b.splatLike(e, 23)));
+        Value scale = b.optimizationBarrier(b.bitcastConvert(bits, FloatType.F32)).get(0);
+        long[] es = dims(lead, 2, 16);
+        Value v = e2m1(b, halves(b, bytes(b, raw, 1, 17), lead));
+        return b.mul(b.convert(v, FloatType.F32), expand(b, scale, es));
+    }
+
+    /**
+     * {@code [L..., nb, 36]}: UE4M3 scales[4], then qs[32], 8 bytes per 16-element sub-block
+     * (element {@code (s, half, j)}: low or high nibble of {@code qs[8s + j]}); v = value(code)·d_s
+     * ({@code MatMul.getNvfp4}).
+     */
+    private static Value nvfp4(HloBuilder b, Value raw, long[] lead) {
+        long[] four = dims(lead, 4);
+        Value x = u8(b, bytes(b, raw, 0, 4));
+        Value d = b.optimizationBarrier(ue4m3(b, x, four)).get(0);
+        long[] es = dims(lead, 4, 2, 8);
+        Value q = expand(b, b.reshape(u8(b, bytes(b, raw, 4, 36)), dims(lead, 4, 1, 8)), es);
+        Value v = e2m1(b, nibble(b, q, lead.length + 1));
+        return b.mul(b.convert(v, FloatType.F32), expand(b, d, es));
+    }
+
+    // Low-bit formats ({@code MatMul.getQ1_0 / getQ2 / getPtq1_0 / getTq1_0 / getTq2_0}): integer
+    // codes, then one f32 multiply by the block's f16 scale (exact, as in the scalar decoders).
+
+    /** {@code [L..., nb, 18]}: f16 d, sign bits[16] (LSB first); v = bit ? d : −d. */
+    private static Value q1_0(HloBuilder b, Value raw, long[] lead) {
+        Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
+        long[] es = dims(lead, 16, 8);
+        Value q = expand(b, b.reshape(u8(b, bytes(b, raw, 2, 18)), dims(lead, 16, 1)), es);
+        Value bit =
+                b.and(
+                        b.shiftRightLogical(q, b.iota(IntegerType.I32, lead.length + 1, es)),
+                        i32(b, es, 1));
+        Value de = expand(b, d, es);
+        return b.select(b.compare(HloBuilder.Cmp.NE, bit, i32(b, es, 0)), de, b.neg(de));
+    }
+
+    /**
+     * Q2_0 ({@code qk} 64) / PQ2_0 (128): {@code [L..., nb, 2 + qk/4]}: f16 d, 2-bit codes LSB
+     * first (element {@code 4j + c}: bits {@code 2c, 2c+1} of byte {@code j}); v = (code − 1)·d.
+     */
+    private static Value q2(HloBuilder b, Value raw, long[] lead, int qk) {
+        Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
+        long[] es = dims(lead, qk / 4, 4);
+        Value q =
+                expand(
+                        b,
+                        b.reshape(u8(b, bytes(b, raw, 2, 2 + qk / 4)), dims(lead, qk / 4, 1)),
+                        es);
+        Value shift = b.mul(b.iota(IntegerType.I32, lead.length + 1, es), i32(b, es, 2));
+        Value code = b.and(b.shiftRightLogical(q, shift), i32(b, es, 3));
+        return b.mul(b.convert(b.sub(code, i32(b, es, 1)), FloatType.F32), expand(b, d, es));
+    }
+
+    /**
+     * {@code [L..., nb, 66]}: 2-bit codes[64], f16 d; element {@code (h, s, j)} = {@code 128h + 32s
+     * + j} is bits {@code 2s, 2s+1} of byte {@code 32h + j}; v = (code − 1)·d.
+     */
+    private static Value tq2_0(HloBuilder b, Value raw, long[] lead) {
+        Value d = b.optimizationBarrier(f16(b, raw, 64, lead)).get(0);
+        long[] es = dims(lead, 2, 4, 32);
+        Value q = expand(b, b.reshape(u8(b, bytes(b, raw, 0, 64)), dims(lead, 2, 1, 32)), es);
+        Value shift = b.mul(b.iota(IntegerType.I32, lead.length + 1, es), i32(b, es, 2));
+        Value code = b.and(b.shiftRightLogical(q, shift), i32(b, es, 3));
+        return b.mul(b.convert(b.sub(code, i32(b, es, 1)), FloatType.F32), expand(b, d, es));
+    }
+
+    /**
+     * Base-3 packed blocks (TQ1_0, PTQ1_0): stages {@code {at, c, n}} of {@code c} bytes holding
+     * {@code n} trits each, element {@code n'·c + m} of a stage = trit {@code n'} of byte {@code
+     * m}: {@code q = (byte·3^n') & 255}, trit {@code (3q) >> 8}; v = (trit − 1)·d, f16 d at {@code
+     * dAt}. The stages are concatenated in element order.
+     */
+    private static Value ternary(HloBuilder b, Value raw, long[] lead, int dAt, int[][] stages) {
+        Value d = b.optimizationBarrier(f16(b, raw, dAt, lead)).get(0);
+        int[] pow3 = {1, 3, 9, 27, 81};
+        Value[] parts = new Value[stages.length];
+        long total = 0;
+        for (int s = 0; s < stages.length; s++) {
+            int at = stages[s][0], c = stages[s][1], n = stages[s][2];
+            long[] es = dims(lead, n, c);
+            Value q = expand(b, b.reshape(u8(b, bytes(b, raw, at, at + c)), dims(lead, 1, c)), es);
+            Value p =
+                    b.broadcastInDim(
+                            b.constantI32(Arrays.copyOf(pow3, n), n), new long[] {lead.length}, es);
+            Value t = b.and(b.mul(q, p), i32(b, es, 255));
+            t = b.shiftRightLogical(b.mul(t, i32(b, es, 3)), i32(b, es, 8));
+            parts[s] = b.reshape(b.sub(t, i32(b, es, 1)), dims(lead, (long) n * c));
+            total += (long) n * c;
+        }
+        long[] es = dims(lead, total);
+        Value trit = b.concatenate(lead.length, parts);
+        return b.mul(b.convert(trit, FloatType.F32), expand(b, d, es));
+    }
+
+    /**
+     * {@code MatMul.ue4m3ToFp32} on i32 codes {@code x}: 0 for {@code x ∈ {0, 0x7F}}; else with
+     * {@code e = (x >> 3) & 15}, {@code m = x & 7}: {@code (1 + m/8)·2^(e−8)} (normal) or {@code
+     * m·2^−10}. Every step is exact in f32, so building the normal value's bits directly gives the
+     * same float.
+     */
+    private static Value ue4m3(HloBuilder b, Value x, long[] shape) {
+        Value e = b.and(b.shiftRightLogical(x, i32(b, shape, 3)), i32(b, shape, 15));
+        Value m = b.and(x, i32(b, shape, 7));
+        Value normal =
+                b.bitcastConvert(
+                        b.or(
+                                b.shiftLeft(b.add(e, i32(b, shape, 119)), i32(b, shape, 23)),
+                                b.shiftLeft(m, i32(b, shape, 20))),
+                        FloatType.F32);
+        Value sub =
+                b.mul(
+                        b.convert(m, FloatType.F32),
+                        b.constant(TensorType.of(FloatType.F32, shape), 0x1p-10));
+        Value v = b.select(b.compare(HloBuilder.Cmp.EQ, e, i32(b, shape, 0)), sub, normal);
+        Value zero =
+                b.or(
+                        b.compare(HloBuilder.Cmp.EQ, x, i32(b, shape, 0)),
+                        b.compare(HloBuilder.Cmp.EQ, x, i32(b, shape, 0x7F)));
+        return b.select(zero, b.constant(TensorType.of(FloatType.F32, shape), 0), v);
+    }
+
+    /**
+     * E2M1 codes (i32 {@code 0..15}) as their integer values {@code ±{0,1,2,3,4,6,8,12}}: {@code c
+     * = code & 7} is itself below 4, else {@code (2 + (c & 1)) << ((c >> 1) − 1)}; bit 3 is the
+     * sign.
+     */
+    private static Value e2m1(HloBuilder b, Value code) {
+        long[] s = HloBuilder.dims(code);
+        Value c = b.and(code, i32(b, s, 7));
+        Value big =
+                b.shiftLeft(
+                        b.add(b.and(c, i32(b, s, 1)), i32(b, s, 2)),
+                        b.sub(b.shiftRightLogical(c, i32(b, s, 1)), i32(b, s, 1)));
+        Value mag = b.select(b.compare(HloBuilder.Cmp.LT, c, i32(b, s, 4)), c, big);
+        Value negative = b.compare(HloBuilder.Cmp.NE, b.and(code, i32(b, s, 8)), i32(b, s, 0));
+        return b.select(negative, b.neg(mag), mag);
+    }
+
+    /** Nibble bytes {@code [L..., nb, 16]} → {@code [L..., nb, 2, 16]} (i32): low, then high. */
+    private static Value halves(HloBuilder b, Value qs, long[] lead) {
+        long[] es = dims(lead, 2, 16);
+        Value q = expand(b, b.reshape(u8(b, qs), dims(lead, 1, 16)), es);
+        return nibble(b, q, lead.length);
+    }
+
+    /**
+     * {@code q | bit(16·half + j of the u32 at byte at) << 4}, {@code q} {@code [L..., nb, 2, 16]}.
+     */
+    private static Value fifthBit(HloBuilder b, Value raw, long at, Value q, long[] lead) {
+        long[] es = dims(lead, 2, 16);
+        Value qh = u8(b, bytes(b, raw, at, at + 1));
+        for (int k = 1; k < 4; k++) {
+            Value next = u8(b, bytes(b, raw, at + k, at + k + 1));
+            qh = b.or(qh, b.shiftLeft(next, b.splatLike(next, 8 * k)));
+        }
+        qh = expand(b, b.reshape(qh, dims(lead, 1, 1)), es);
+        Value bit =
+                b.add(
+                        b.mul(b.iota(IntegerType.I32, lead.length, es), i32(b, es, 16)),
+                        b.iota(IntegerType.I32, lead.length + 1, es));
+        Value hi = b.and(b.shiftRightLogical(qh, bit), i32(b, es, 1));
+        return b.or(q, b.shiftLeft(hi, i32(b, es, 4)));
     }
 
     /**

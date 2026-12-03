@@ -33,4 +33,23 @@ public final class Norm {
         }
         return b.mul(x, b.broadcastInDim(inv, map, d));
     }
+
+    /**
+     * {@code (x − mean) / sqrt(var + eps) · γ + β} over the last axis, the variance centered
+     * ({@code Norms.layerNorm}); {@code gamma} and {@code beta} are {@code [n]}.
+     */
+    public static Value layer(HloBuilder b, Value x, Value gamma, Value beta, double eps) {
+        long[] d = HloBuilder.dims(x);
+        int last = d.length - 1;
+        long[] keep = new long[last];
+        for (int i = 0; i < last; i++) {
+            keep[i] = i;
+        }
+        Value mean = b.mulScalar(b.reduceSum(x, last), 1.0 / d[last]);
+        Value centered = b.sub(x, b.broadcastInDim(mean, keep, d));
+        Value var = b.mulScalar(b.reduceSum(b.mul(centered, centered), last), 1.0 / d[last]);
+        Value inv = b.rsqrt(b.addScalar(var, eps));
+        Value y = b.mul(centered, b.broadcastInDim(inv, keep, d));
+        return b.add(b.mul(y, b.broadcastTo(gamma, d)), b.broadcastTo(beta, d));
+    }
 }

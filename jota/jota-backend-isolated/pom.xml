@@ -14,6 +14,87 @@
     to it over a local Unix domain socket, so that a native crash fails the calls instead of
     killing the calling JVM. Pure Java. Not published to Maven Central.</description>
 
-  <!-- Phases 1-3 (process, transport, supervision, shared memory) need nothing from jota;
-       the "isolated" device (phase 5) will add jota-tensor and jota-stablehlo. -->
+  <!-- The process / transport core (packages isolated, wire, server, spi) uses nothing from jota;
+       only the "isolated" device (package device) needs jota-stablehlo (and through it
+       jota-tensor). -->
+  <dependencies>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jota-stablehlo</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <!-- the default target of the isolated device, in the child (same classpath) -->
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jota-backend-panama</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <!-- passed on to the isolated device's child (every jota.* property is), so the
+                 device tests can crash it on purpose -->
+            <jota.isolated.testCrashes>true</jota.isolated.testCrashes>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+
+  <profiles>
+    <!-- -Pisolated: also run the shared jota-tensor / jota-memory suites on the isolated device
+         (target panama in the child by default; -Djota.isolated.target=xla|iree|... to change). -->
+    <profile>
+      <id>isolated</id>
+      <properties>
+        <jota.test.device>isolated</jota.test.device>
+      </properties>
+      <!-- the other targets the child can run (pure Java bindings; unavailable, so harmless,
+           until -Djota.xla.plugin / -Djota.iree.* point at the native libraries) -->
+      <dependencies>
+        <dependency>
+          <groupId>com.qxotic</groupId>
+          <artifactId>jota-backend-xla</artifactId>
+          <version>${project.version}</version>
+          <scope>test</scope>
+        </dependency>
+        <dependency>
+          <groupId>com.qxotic</groupId>
+          <artifactId>jota-backend-iree</artifactId>
+          <version>${project.version}</version>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.codehaus.mojo</groupId>
+            <artifactId>build-helper-maven-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>shared-test-sources</id>
+                <goals>
+                  <goal>add-test-source</goal>
+                </goals>
+                <phase>generate-test-sources</phase>
+                <configuration>
+                  <sources>
+                    <source>${project.basedir}/../jota-tensor/src/testkit/java</source>
+                    <source>${project.basedir}/../jota-memory/src/testkit/java</source>
+                  </sources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>
