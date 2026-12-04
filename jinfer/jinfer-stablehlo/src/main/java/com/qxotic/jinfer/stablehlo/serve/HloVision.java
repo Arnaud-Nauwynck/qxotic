@@ -180,27 +180,7 @@ public final class HloVision {
                     "jinfer.hlo.vision: " + unsupported.getMessage(), unsupported);
         }
         HloRunner runner = open(e.model(), tensors, backend, arena);
-        MediaProjector<Media.Image> images =
-                switch (e.config()) {
-                    case Qwen35VisionHloExporter.Config c ->
-                            new HloQwen35Vision(
-                                    geometry,
-                                    runner,
-                                    c,
-                                    gguf.getValueOrDefault(
-                                            float[].class,
-                                            "clip.vision.image_mean",
-                                            new float[] {0.5f, 0.5f, 0.5f}),
-                                    gguf.getValueOrDefault(
-                                            float[].class,
-                                            "clip.vision.image_std",
-                                            new float[] {0.5f, 0.5f, 0.5f}));
-                    case Gemma4VisionHloExporter.Config c ->
-                            new HloGemma4Vision(geometry, runner, c);
-                    case Gemma4UnifiedVisionHloExporter.Config c ->
-                            new HloGemma4Vision(geometry, runner, c);
-                    default -> throw new IllegalStateException("config " + e.config());
-                };
+        MediaProjector<Media.Image> images = projector(geometry, runner, gguf, e.config());
         return new Multimodal() {
             @Override
             @SuppressWarnings("unchecked")
@@ -214,6 +194,34 @@ public final class HloVision {
             public boolean supports(Class<? extends Media> modality) {
                 return java.supports(modality);
             }
+        };
+    }
+
+    /**
+     * The image projector that runs the vision program {@code runner} (weights bound) of an
+     * exporter {@code config} ({@link Exported#config}); {@code geometry}: the Java port's
+     * projector of the same mmproj {@code gguf} (image geometry and plan id).
+     */
+    static MediaProjector<Media.Image> projector(
+            MediaProjector<Media.Image> geometry, HloRunner runner, GGUF gguf, Object config) {
+        return switch (config) {
+            case Qwen35VisionHloExporter.Config c ->
+                    new HloQwen35Vision(
+                            geometry,
+                            runner,
+                            c,
+                            gguf.getValueOrDefault(
+                                    float[].class,
+                                    "clip.vision.image_mean",
+                                    new float[] {0.5f, 0.5f, 0.5f}),
+                            gguf.getValueOrDefault(
+                                    float[].class,
+                                    "clip.vision.image_std",
+                                    new float[] {0.5f, 0.5f, 0.5f}));
+            case Gemma4VisionHloExporter.Config c -> new HloGemma4Vision(geometry, runner, c);
+            case Gemma4UnifiedVisionHloExporter.Config c ->
+                    new HloGemma4Vision(geometry, runner, c);
+            default -> throw new IllegalStateException("config " + config);
         };
     }
 
@@ -243,7 +251,7 @@ public final class HloVision {
     }
 
     /** The program on {@code backend} with {@code tensors} bound, closed with {@code arena}. */
-    private static HloRunner open(
+    static HloRunner open(
             ExportedModel exported,
             Map<String, MemoryView<MemorySegment>> tensors,
             String backend,

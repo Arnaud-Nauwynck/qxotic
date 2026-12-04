@@ -76,6 +76,17 @@ model:
 - `--write` saves the batches as `run_package.py --feed` arguments, with the Java logits, so that a
   Python run can be compared with `--python-logits`.
 
+`tools/export.sh check NAME.vision model.gguf --mmproj mmproj.gguf [--image FILE|WxH]...
+[--tolerance T]` checks a vision package instead:
+
+- each image (a file, or `WxH` for a synthetic one; default `112x112`, `160x96`, `448x320`) is
+  encoded by the port's Java tower and by the package's `vision_N` entries (mmproj tensors, host
+  preprocessing of `HloQwen35Vision` / `HloGemma4Vision`);
+- it prints the max |Δ| of each image against its largest |value|, and whether the package key
+  matches this mmproj exported by the current code (then the weight type is known);
+- the default tolerance is 2e-3 relative for f32 weights, 2e-2 otherwise. An image the Java tower
+  refuses is skipped; one larger than the largest entry fails.
+
 `TinyExportsTest` (opt-in, `-Dstablehlo.exportDir=DIR`) writes every exporter's program for its
 parity test's tiny configurations (`DIR/tiny-<arch>-<variant>/`, plus `tiny-sha256.txt`).
 

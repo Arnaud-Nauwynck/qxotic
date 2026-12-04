@@ -145,9 +145,11 @@ public final class Qwen35VisionHloExporter {
     /**
      * {@code patchCounts}: one {@code vision_N} entry per count (a multiple of 4); {@code
      * weightType}: the storage of the float weight arguments ({@code F32}, {@code F16} or {@code
-     * BF16}; the position table and biases stay f32 as the Java tower reads them).
+     * BF16}; the position table and biases stay f32 as the Java tower reads them); {@code
+     * rationalTanh}: the GELUs use jinfer's rational tanh, as {@code Qwen35Vision}'s vector kernel
+     * ({@code Activations.geluInPlace}) does, else the exact {@code tanh} of its scalar path.
      */
-    public record Options(int[] patchCounts, ElementType weightType) {
+    public record Options(int[] patchCounts, ElementType weightType, boolean rationalTanh) {
 
         public Options {
             patchCounts = patchCounts.clone();
@@ -166,7 +168,12 @@ public final class Qwen35VisionHloExporter {
             }
         }
 
-        /** F32 weights. */
+        /** The rational tanh of the Java tower's vector path. */
+        public Options(int[] patchCounts, ElementType weightType) {
+            this(patchCounts, weightType, true);
+        }
+
+        /** F32 weights, the rational tanh. */
         public Options(int... patchCounts) {
             this(patchCounts, FloatType.F32);
         }
@@ -231,7 +238,7 @@ public final class Qwen35VisionHloExporter {
         for (int n : options.patchCounts()) {
             String name = "vision_" + n;
             entries.add(new EntryPoint(name, n, true, EntryPoint.Kind.VISION));
-            entry(module.function(name), c, weights, format, n);
+            entry(module.function(name), c, weights, format, n, options.rationalTanh());
         }
         return new ExportedModel(
                 module.build(), new ProgramManifest(ARCHITECTURE, 0, weights, List.of(), entries));
@@ -242,7 +249,8 @@ public final class Qwen35VisionHloExporter {
             Config c,
             List<Slot> weightSlots,
             Function<String, Quant.Format> format,
-            int n) {
+            int n,
+            boolean rational) {
         Map<String, Value> args = new HashMap<>();
         for (Slot s : weightSlots) {
             args.put(s.name(), f.arg(s.name(), s.type()));
@@ -254,7 +262,7 @@ public final class Qwen35VisionHloExporter {
         Value count = f.arg("count", TensorType.of(IntegerType.I32));
         HloBuilder b = f.body();
         WeightValues w = new WeightValues(b, args, format);
-        f.returns(tower(b, w, c, n, patches, posIndex, posWeight, coords, count));
+        f.returns(tower(b, w, c, n, patches, posIndex, posWeight, coords, count, rational));
     }
 
     /** {@code Qwen35Vision.encode} from the im2col rows on: {@code [n/4, modelDim]}. */
@@ -267,7 +275,8 @@ public final class Qwen35VisionHloExporter {
             Value posIndex,
             Value posWeight,
             Value coords,
-            Value count) {
+            Value count,
+            boolean rational) {
         int d = c.visionDim();
         // patch embedding: two kernels summed, the bias, the blended position rows
         Value x =
@@ -350,7 +359,7 @@ public final class Qwen35VisionHloExporter {
                             x,
                             Linear.apply(
                                     b,
-                                    Activations.gelu(b, up),
+                                    Activations.gelu(b, up, rational),
                                     w.get(p + "ffn_down.weight"),
                                     w.get(p + "ffn_down.bias")));
         }
@@ -360,7 +369,9 @@ public final class Qwen35VisionHloExporter {
         Value merged = b.reshape(x, n / 4, 4L * d);
         Value hidden =
                 Activations.gelu(
-                        b, Linear.apply(b, merged, w.get("mm.0.weight"), w.get("mm.0.bias")));
+                        b,
+                        Linear.apply(b, merged, w.get("mm.0.weight"), w.get("mm.0.bias")),
+                        rational);
         return Linear.apply(b, hidden, w.get("mm.2.weight"), w.get("mm.2.bias"));
     }
 
