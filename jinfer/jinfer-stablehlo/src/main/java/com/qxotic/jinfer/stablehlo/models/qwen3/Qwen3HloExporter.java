@@ -36,8 +36,8 @@ public final class Qwen3HloExporter {
      * decode} for 1, padded {@code prefill_N} otherwise); {@code weightType}: element type of the
      * float weight arguments; {@code formats}: per weight name, a storage format overriding it
      * ({@code RAW} GGUF blocks); {@code rope}: the RoPE schedule, {@code null} for {@code
-     * RoPE.plain(headSize, ropeTheta)} (a checkpoint with {@code rope_freqs.weight} needs {@code
-     * RoPE.withFreqFactors}, as {@code Qwen3.loadWeights} builds it).
+     * RoPE.plain(ropeDim, ropeTheta)} (a checkpoint with {@code rope_freqs.weight} needs {@code
+     * RoPE.withFreqFactors(ropeDim, …)}, as {@code Qwen3.loadWeights} builds it).
      */
     public record Options(
             int contextCapacity,
@@ -80,7 +80,7 @@ public final class Qwen3HloExporter {
         this.c = c;
         this.options = options;
         this.rope =
-                options.rope() != null ? options.rope() : RoPE.plain(c.headSize(), c.ropeTheta());
+                options.rope() != null ? options.rope() : RoPE.plain(c.ropeDim(), c.ropeTheta());
     }
 
     /** The program and its manifest. */

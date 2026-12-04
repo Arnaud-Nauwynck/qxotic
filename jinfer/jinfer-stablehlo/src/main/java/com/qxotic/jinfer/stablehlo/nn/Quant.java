@@ -376,12 +376,13 @@ public final class Quant {
     }
 
     /**
-     * {@code MatMul.ue4m3ToFp32} on i32 codes {@code x}: 0 for {@code x ∈ {0, 0x7F}}; else with
-     * {@code e = (x >> 3) & 15}, {@code m = x & 7}: {@code (1 + m/8)·2^(e−8)} (normal) or {@code
-     * m·2^−10}. Every step is exact in f32, so building the normal value's bits directly gives the
-     * same float.
+     * {@code MatMul.ue4m3ToFp32} on i32 codes {@code x}, bit 7 ignored ({@code x & 0x7F}, as its
+     * table does): 0 for {@code x & 0x7F ∈ {0, 0x7F}}; else with {@code e = (x >> 3) & 15}, {@code
+     * m = x & 7}: {@code (1 + m/8)·2^(e−8)} (normal) or {@code m·2^−10}. Every step is exact in
+     * f32, so building the normal value's bits directly gives the same float.
      */
-    private static Value ue4m3(HloBuilder b, Value x, long[] shape) {
+    private static Value ue4m3(HloBuilder b, Value code, long[] shape) {
+        Value x = b.and(code, i32(b, shape, 0x7F));
         Value e = b.and(b.shiftRightLogical(x, i32(b, shape, 3)), i32(b, shape, 15));
         Value m = b.and(x, i32(b, shape, 7));
         Value normal =
