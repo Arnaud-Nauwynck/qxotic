@@ -506,26 +506,45 @@ public final class Moe {
                         b.iota(HloBuilder.type(r.experts()).elementType(), 2, tke));
         Value w = b.broadcastInDim(r.weights(), new long[] {0, 1}, tke);
         Value combine = b.reduceSum(b.select(hit, w, b.splatLike(w, 0)), 1); // [T, E]
+        // The weight stack is the dot's left operand, contracted on its last (contiguous) axis, and
+        // the small result is transposed. With x on the left, XLA CPU fuses each expert decode with
+        // a transpose of the whole stack to [D, E·Fe] (writes strided by E·Fe): gpt-oss-20b, one
+        // stack [32, 2880, 2880], 1.27 s against 0.27 s this way.
         long[] none = {};
         Value g =
                 gate == null
                         ? null
-                        : b.dotGeneral(x, f32(b, gate), none, none, new long[] {1}, new long[] {2});
-        Value u = b.dotGeneral(x, f32(b, up), none, none, new long[] {1}, new long[] {2});
+                        : b.transpose(
+                                b.dotGeneral(
+                                        f32(b, gate), x, none, none, new long[] {2}, new long[] {1}),
+                                2,
+                                0,
+                                1);
+        Value u =
+                b.transpose(
+                        b.dotGeneral(f32(b, up), x, none, none, new long[] {2}, new long[] {1}),
+                        2,
+                        0,
+                        1); // [T, E, Fe]
         if (biases != null) {
             long[] gd = HloBuilder.dims(u);
             g = b.add(g, b.broadcastInDim(f32(b, biases.gate()), new long[] {1, 2}, gd));
             u = b.add(u, b.broadcastInDim(f32(b, biases.up()), new long[] {1, 2}, gd));
         }
         Value h = act.apply(b, g, u); // [T, E, Fe]
+        // [E, D, T] (weights on the left, as above), then [E, T, D]
         Value o =
-                b.dotGeneral(
-                        h,
-                        f32(b, down),
-                        new long[] {1},
-                        new long[] {0},
-                        new long[] {2},
-                        new long[] {2});
+                b.transpose(
+                        b.dotGeneral(
+                                f32(b, down),
+                                h,
+                                new long[] {0},
+                                new long[] {1},
+                                new long[] {2},
+                                new long[] {2}),
+                        0,
+                        2,
+                        1);
         if (biases != null) {
             o =
                     b.add(
