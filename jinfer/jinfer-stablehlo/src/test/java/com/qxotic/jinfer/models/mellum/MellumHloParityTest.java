@@ -56,6 +56,11 @@ class MellumHloParityTest {
      * dim 32, 4 layers (window, window, window, full), 4 heads / 2 KV heads of 8, 4 experts of 32.
      */
     static Mellum.Configuration config(float yarnFactor) {
+        return config(yarnFactor, 4);
+    }
+
+    /** {@link #config(float)} with a sliding window of {@code window} positions. */
+    static Mellum.Configuration config(float yarnFactor, int window) {
         return new Mellum.Configuration(
                 32,
                 4,
@@ -68,7 +73,7 @@ class MellumHloParityTest {
                 4,
                 2,
                 32,
-                4,
+                window,
                 new boolean[] {true, true, true, false},
                 10_000.0,
                 yarnFactor,
@@ -149,21 +154,55 @@ class MellumHloParityTest {
         return tensors;
     }
 
+    /**
+     * The real model's shape: a ring (window 8) wider than the prefill batch (4 rows), filled by
+     * several chunks, then wrapped by chunks and steps (32 positions, context 32); the chunks at 7,
+     * 15 and 23 straddle the ring's end (slots 7 → 0).
+     */
+    @Test
+    void ringWiderThanTheBatchWraps() {
+        check(
+                config(4f, 8),
+                false,
+                new int[][] {
+                    {3, 1, 4, 1},
+                    {5, 9, 2},
+                    {6, 5, 3, 5},
+                    {8, 9, 7, 9},
+                    {3, 2},
+                    {3, 8, 4, 6},
+                    {2, 6},
+                    {4, 3, 3, 8},
+                    {3, 2},
+                    {7},
+                    {9, 5}
+                },
+                new MellumHloExporter.Options(CONTEXT, 4, 1),
+                InterpreterHloRunner::new);
+    }
+
     private static void check(
             Mellum.Configuration c, boolean rawQ8, Function<ExportedModel, HloRunner> open) {
+        check(c, rawQ8, CALLS, new MellumHloExporter.Options(CONTEXT, 8, 1), open);
+    }
+
+    private static void check(
+            Mellum.Configuration c,
+            boolean rawQ8,
+            int[][] calls,
+            MellumHloExporter.Options options,
+            Function<ExportedModel, HloRunner> open) {
         try (Arena arena = Arena.ofShared()) {
             Map<String, Quant.Format> formats = new HashMap<>();
             Map<String, MemoryView<MemorySegment>> tensors = tensors(c, rawQ8, formats, arena);
-            ExportedModel exported =
-                    MellumHloExporter.export(
-                            c, new MellumHloExporter.Options(CONTEXT, 8, 1).withFormats(formats));
+            ExportedModel exported = MellumHloExporter.export(c, options.withFormats(formats));
             Hlo.assertVerifies(exported.program());
             Hlo.assertRoundTrips(exported.program());
             Mellum model = new Mellum(c, null, Mellum.loadWeights(tensors, c));
             Mellum.State state = model.newState(CONTEXT, 16);
             try (HloRunner runner = open.apply(exported)) {
                 runner.bindWeights(GgufWeights.of(tensors, GgufWeights.TIED_OUTPUT));
-                for (int[] tokens : CALLS) {
+                for (int[] tokens : calls) {
                     model.ingest(
                             state,
                             tokens.length == 1 ? Batch.step(tokens[0]) : Batch.prefill(tokens));

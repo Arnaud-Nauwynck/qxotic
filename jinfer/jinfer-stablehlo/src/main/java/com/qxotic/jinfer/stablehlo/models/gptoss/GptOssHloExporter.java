@@ -4,7 +4,6 @@ import com.qxotic.jinfer.kernels.RoPE;
 import com.qxotic.jinfer.models.gptoss.GptOss;
 import com.qxotic.jinfer.stablehlo.build.HloBuilder;
 import com.qxotic.jinfer.stablehlo.nn.Attention;
-import com.qxotic.jinfer.stablehlo.nn.Linear;
 import com.qxotic.jinfer.stablehlo.nn.Moe;
 import com.qxotic.jinfer.stablehlo.nn.Norm;
 import com.qxotic.jinfer.stablehlo.nn.Quant;
@@ -238,7 +237,7 @@ public final class GptOssHloExporter {
 
     /** {@code x · Wᵀ + bias} ({@code MatMul.gemm} then {@code Ops.addRowBiasInPlace}). */
     private static Value linear(HloBuilder b, WeightValues w, String name, Value x) {
-        return Linear.apply(b, x, w.get(name + ".weight"), w.get(name + ".bias"));
+        return w.linear(name + ".weight", x, name + ".bias");
     }
 
     private Value attention(

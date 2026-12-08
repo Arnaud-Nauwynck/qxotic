@@ -16,6 +16,7 @@ import com.qxotic.jinfer.media.MediaProjector;
 import com.qxotic.jinfer.media.Multimodal;
 import com.qxotic.jinfer.models.gemma4.Gemma4;
 import com.qxotic.jinfer.models.qwen3.Qwen3;
+import com.qxotic.jinfer.stablehlo.program.ProgramManifest;
 import com.qxotic.jinfer.stablehlo.program.ProgramManifest.EntryPoint;
 import com.qxotic.jinfer.stablehlo.program.ProgramPackage;
 import com.qxotic.jinfer.stablehlo.runtime.HloRunner;
@@ -74,6 +75,12 @@ import javax.imageio.ImageIO;
  * media} companion (the tower itself is not run: the rows are given); without {@code --mmproj},
  * Gemma 4 gets a stand-in tower ({@link #withMediaStandIn}).
  *
+ * <p>{@code --java-chunk N}: the Java model reads the prompt in chunks of {@code N} rows; default
+ * the package's largest forward entry ({@link #prefillRows}), i.e. the chunks the package reads,
+ * and {@code 0} for one batch. The Java model attends its current batch's K/V in f32 and earlier
+ * positions from the f16 cache, so a prompt longer than the package's prefill read in one Java
+ * batch differs from the package by up to ~1.5 in the logits (Mellum, 1564 tokens).
+ *
  * <p>{@code --speculate D}, for a package with draft and score entries ({@code --draft} at export):
  * after the batches, greedy speculative decoding of {@code steps} tokens after the prompt, through
  * the package's {@code draft_D} / {@code score_T} entries ({@link HloLanguageModel#speculate}) and,
@@ -102,10 +109,22 @@ public final class HloCheckTool {
             usage: HloCheckTool PACKAGE MODEL.gguf [--backend xla|iree|interpreter|none]
                      [--prompt TEXT | --prompt-ids 1,2,3] [--steps 16] [--min-agree 0.9]
                      [--media N [--mmproj MMPROJ.gguf]] [--write DIR] [--python-logits FILE]
-                     [--speculate D]
+                     [--speculate D] [--java-chunk N]
                    HloCheckTool PACKAGE.vision MODEL.gguf --mmproj MMPROJ.gguf
                      [--backend xla|iree|interpreter] [--image FILE|WxH]... [--tolerance T]\
             """;
+
+    /**
+     * The most token rows one forward entry reads: the chunks the package splits a long prompt
+     * into, hence the Java side's default {@code --java-chunk}.
+     */
+    static int prefillRows(ProgramManifest manifest) {
+        return manifest.entryPoints().stream()
+                .filter(e -> e.kind() == EntryPoint.Kind.FORWARD)
+                .mapToInt(EntryPoint::rows)
+                .max()
+                .orElse(0);
+    }
 
     /** The images of the vision mode when none is given. */
     static final String DEFAULT_IMAGES = "112x112, 160x96, 448x320";
@@ -135,7 +154,8 @@ public final class HloCheckTool {
         Path pkgDir = null, gguf = null, write = null, pythonLogits = null, mmproj = null;
         List<String> images = new ArrayList<>();
         double tolerance = Double.NaN;
-        int media = 0, speculate = -1; // -1: no --speculate
+        // speculate -1: no --speculate; javaChunk -1: the package's prefill size, 0: one batch
+        int media = 0, speculate = -1, javaChunk = -1;
         String backend = "xla", prompt = "The three primary colors are red,";
         int[] promptIds = null;
         int steps = 16;
@@ -160,6 +180,7 @@ public final class HloCheckTool {
                     case "--tolerance" -> tolerance = Double.parseDouble(argv[++i]);
                     case "--media" -> media = Integer.parseInt(argv[++i]);
                     case "--speculate" -> speculate = Integer.parseInt(argv[++i]);
+                    case "--java-chunk" -> javaChunk = Integer.parseInt(argv[++i]);
                     default -> {
                         if (a.startsWith("-")) {
                             throw new IllegalArgumentException("unexpected argument " + a);
@@ -234,6 +255,9 @@ public final class HloCheckTool {
         }
         ProgramPackage pkg = ProgramPackage.read(pkgDir);
         int ctx = pkg.model().manifest().contextCapacity();
+        if (javaChunk < 0) {
+            javaChunk = prefillRows(pkg.model().manifest());
+        }
 
         List<int[]> batches = new ArrayList<>();
         List<float[]> java = new ArrayList<>();
@@ -262,7 +286,19 @@ public final class HloCheckTool {
             long t0 = System.nanoTime();
             try (ContextState s = loaded.model().newState(ctx, batchCapacity)) {
                 for (int i = 0; i < total; i++) {
-                    ingest(loaded.model(), s, batches.get(i), i == 1 ? rows : null);
+                    int[] b = batches.get(i);
+                    if (i == 0 && javaChunk > 0) {
+                        for (int from = 0; from < b.length; from += javaChunk) {
+                            ingest(
+                                    loaded.model(),
+                                    s,
+                                    Arrays.copyOfRange(
+                                            b, from, Math.min(b.length, from + javaChunk)),
+                                    null);
+                        }
+                    } else {
+                        ingest(loaded.model(), s, b, i == 1 ? rows : null);
+                    }
                     float[] l = logits(loaded.model(), s);
                     java.add(l);
                     if (i + 1 < total) {

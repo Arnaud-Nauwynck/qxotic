@@ -63,6 +63,16 @@ public final class WeightValues {
         return Linear.apply(b, x, get(name));
     }
 
+    /**
+     * {@link #linear} plus the bias {@code biasName} ({@code [N]}). An exporter with biased
+     * projections goes through here, not {@code Linear.apply} on {@link #get}: the input is the
+     * frontier that orders the decodes, without it XLA may decode every weight up front.
+     */
+    public Value linear(String name, Value x, String biasName) {
+        frontier = x;
+        return Linear.apply(b, x, get(name), get(biasName));
+    }
+
     /** Rows {@code indices} of table {@code name}, as f32. */
     public Value rows(String name, Value indices) {
         return Quant.dequant(b, format.apply(name), b.take(stored(name), indices));
