@@ -201,9 +201,9 @@ public final class MellumHloExporter {
                                     options.moe(),
                                     h,
                                     r,
-                                    w.get(p + "ffn_gate_exps.weight"),
-                                    w.get(p + "ffn_up_exps.weight"),
-                                    w.get(p + "ffn_down_exps.weight")));
+                                    w.experts(p + "ffn_gate_exps.weight"),
+                                    w.experts(p + "ffn_up_exps.weight"),
+                                    w.experts(p + "ffn_down_exps.weight")));
         }
         Value last = Norm.rms(b, e.lastRow(x), w.get("output_norm.weight"), eps);
         return w.linear("output.weight", last);

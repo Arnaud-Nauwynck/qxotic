@@ -257,9 +257,9 @@ public final class LagunaHloExporter {
                         options.moe(),
                         h,
                         r,
-                        w.get(p + "ffn_gate_exps.weight"),
-                        w.get(p + "ffn_up_exps.weight"),
-                        w.get(p + "ffn_down_exps.weight"));
+                        w.experts(p + "ffn_gate_exps.weight"),
+                        w.experts(p + "ffn_up_exps.weight"),
+                        w.experts(p + "ffn_down_exps.weight"));
         Value shared =
                 Ffn.swiglu(
                         b,

@@ -1,0 +1,125 @@
+package com.qxotic.jinfer.stablehlo.program;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.qxotic.jinfer.stablehlo.build.HloBuilder;
+import com.qxotic.jinfer.stablehlo.build.HloFunction;
+import com.qxotic.jinfer.stablehlo.build.HloModule;
+import com.qxotic.jinfer.stablehlo.nn.Linear;
+import com.qxotic.jinfer.stablehlo.nn.Quant;
+import com.qxotic.jinfer.stablehlo.nn.QuantTest;
+import com.qxotic.jinfer.stablehlo.testing.Hlo;
+import com.qxotic.jota.stablehlo.attr.DenseElementsAttr;
+import com.qxotic.jota.stablehlo.interpret.Tensor;
+import com.qxotic.jota.stablehlo.ir.Operation;
+import com.qxotic.jota.stablehlo.ir.Program;
+import com.qxotic.jota.stablehlo.ir.Value;
+import com.qxotic.jota.stablehlo.op.OptimizationBarrierOp;
+import com.qxotic.jota.stablehlo.type.FloatType;
+import com.qxotic.jota.stablehlo.type.TensorType;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import org.junit.jupiter.api.Test;
+
+/**
+ * {@link WeightValues}' decode order: a matrix weight is decoded behind an {@code
+ * optimization_barrier} with the frontier (the input of its own projection, or of the last one
+ * before a {@code get}), vectors and weights used before any projection are not; the values are
+ * those of a plain decode.
+ */
+class WeightValuesTest {
+
+    private static final int D = 64;
+
+    /** {@code w0} (read before any projection), {@code w1}, {@code w2}: Q8_0 [D, D]; n: f32 [D]. */
+    private record Built(Program program, Value x, Value y, Map<String, Value> args) {}
+
+    private static Built build(boolean sequenced) {
+        HloModule m = new HloModule();
+        HloFunction fn = m.function("main");
+        HloBuilder b = fn.body();
+        TensorType q = Quant.storage(Quant.Format.Q8_0, D, D);
+        Map<String, Value> args = new LinkedHashMap<>();
+        Value x = fn.arg("x", TensorType.of(FloatType.F32, 2, D));
+        for (String w : List.of("w0", "w1", "w2")) {
+            args.put(w, fn.arg(w, q));
+        }
+        args.put("n", fn.arg("n", TensorType.of(FloatType.F32, D)));
+        Map<String, Quant.Format> formats =
+                Map.of(
+                        "w0", Quant.Format.Q8_0,
+                        "w1", Quant.Format.Q8_0,
+                        "w2", Quant.Format.Q8_0,
+                        "n", Quant.Format.F32);
+        Value y, out;
+        if (sequenced) {
+            WeightValues wv = new WeightValues(b, args, formats::get);
+            Value h = Linear.apply(b, x, wv.get("w0"));
+            y = wv.linear("w1", h);
+            Value w2 = wv.get("w2"); // after w1's projection: frontier h
+            Value z = Linear.apply(b, y, w2);
+            out = b.mul(z, b.broadcastTo(wv.get("n"), 2, D));
+        } else {
+            Map<String, Value> d = new HashMap<>();
+            for (var e : args.entrySet()) {
+                d.put(e.getKey(), Quant.dequant(b, formats.get(e.getKey()), e.getValue()));
+            }
+            Value h = Linear.apply(b, x, d.get("w0"));
+            y = Linear.apply(b, h, d.get("w1"));
+            Value z = Linear.apply(b, y, d.get("w2"));
+            out = b.mul(z, b.broadcastTo(d.get("n"), 2, D));
+        }
+        fn.returns(out);
+        return new Built(m.build(), x, y, args);
+    }
+
+    @Test
+    void matrixWeightsAreDecodedAfterTheFrontier() {
+        Built p = build(true);
+        Hlo.assertVerifies(p.program());
+        Hlo.assertRoundTrips(p.program());
+        // barrier operand 0 (a weight argument) -> operand 1 (the frontier)
+        Map<Value, Value> after = new HashMap<>();
+        p.program()
+                .operation()
+                .walk(
+                        (Operation op) -> {
+                            if (op.name().equals(OptimizationBarrierOp.NAME)
+                                    && op.numOperands() == 2
+                                    && op.operand(0).isBlockArgument()) {
+                                after.put(op.operand(0), op.operand(1));
+                            }
+                        });
+        assertEquals(2, after.size(), after.toString());
+        // w1: its own input h, which is the output of the w0 projection
+        Value h = after.get(p.args().get("w1"));
+        assertTrue(h != null && !h.isBlockArgument());
+        // w2, read with get() after w1's projection: the same frontier
+        assertSame(h, after.get(p.args().get("w2")));
+        assertTrue(!after.containsKey(p.args().get("w0")), "w0 is read before any projection");
+        assertTrue(!after.containsKey(p.args().get("n")), "n is a vector");
+    }
+
+    @Test
+    void theValuesAreThoseOfAPlainDecode() {
+        Random r = new Random(3);
+        Tensor x = Hlo.f32(Hlo.random(r, 2 * D, 1f), 2, D);
+        TensorType q = Quant.storage(Quant.Format.Q8_0, D, D);
+        Object[] inputs = new Object[5];
+        inputs[0] = x;
+        for (int i = 1; i <= 3; i++) {
+            byte[] raw = QuantTest.randomBlocks(Quant.Format.Q8_0, (long) D * D / 32, r, 0.2f);
+            inputs[i] = Tensor.of(new DenseElementsAttr(q, raw, false));
+        }
+        inputs[4] = Hlo.f32(Hlo.random(r, D, 1f), D);
+        float[] sequenced = Hlo.toFloats(Hlo.run(build(true).program(), "main", inputs).get(0));
+        float[] plain = Hlo.toFloats(Hlo.run(build(false).program(), "main", inputs).get(0));
+        assertArrayEquals(plain, sequenced);
+    }
+}

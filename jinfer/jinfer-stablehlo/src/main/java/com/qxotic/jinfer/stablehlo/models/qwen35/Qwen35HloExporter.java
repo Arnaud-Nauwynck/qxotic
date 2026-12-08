@@ -601,9 +601,9 @@ public final class Qwen35HloExporter {
                         options.moe(),
                         h,
                         r,
-                        wv.get(p + "ffn_gate_exps.weight"),
-                        wv.get(p + "ffn_up_exps.weight"),
-                        wv.get(p + "ffn_down_exps.weight"));
+                        wv.experts(p + "ffn_gate_exps.weight"),
+                        wv.experts(p + "ffn_up_exps.weight"),
+                        wv.experts(p + "ffn_down_exps.weight"));
         if (c.expertSharedFeedForwardLength() == 0) {
             return y;
         }

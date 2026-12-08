@@ -4,6 +4,7 @@ import com.qxotic.jinfer.stablehlo.build.HloBuilder;
 import com.qxotic.jota.stablehlo.ir.Value;
 import com.qxotic.jota.stablehlo.type.FloatType;
 import com.qxotic.jota.stablehlo.type.TensorType;
+import java.util.function.UnaryOperator;
 
 /**
  * Mixture of experts with softmax routing. Mirrors {@code Moe.softmaxSelectTopK} (softmax, top-k,
@@ -23,6 +24,10 @@ import com.qxotic.jota.stablehlo.type.TensorType;
  *
  * The kernel sums the experts of a row in expert order, these forms in route order (gather) or as
  * one contraction (dense): results agree up to float rounding.
+ *
+ * <p>The expert weights are {@link Experts}: the gather form asks only for the selected experts
+ * ({@link Experts#take}), so a quantized stack is gathered in its stored form and only those
+ * experts are decoded ({@code WeightValues.experts}), not all {@code E} of them.
  */
 public final class Moe {
 
@@ -41,6 +46,66 @@ public final class Moe {
      * i32.
      */
     public record Routing(Value weights, Value experts) {}
+
+    /**
+     * A stack of expert weights {@code [E, ...]}, as f32: all of them ({@link #all}, the dense
+     * form), or those at some indices ({@link #take}, the gather form).
+     */
+    public interface Experts {
+
+        /** {@code E}. */
+        long count();
+
+        /** Every expert, {@code [E, ...]}. */
+        Value all();
+
+        /** The experts at {@code indices [N]} i32, {@code [N, ...]}. */
+        Value take(Value indices);
+
+        /**
+         * {@code f} applied to each form, for a map that keeps the expert axis first (e.g. a slice
+         * of axis 1 of a fused gate / up stack).
+         */
+        default Experts map(UnaryOperator<Value> f) {
+            Experts base = this;
+            return new Experts() {
+                @Override
+                public long count() {
+                    return base.count();
+                }
+
+                @Override
+                public Value all() {
+                    return f.apply(base.all());
+                }
+
+                @Override
+                public Value take(Value indices) {
+                    return f.apply(base.take(indices));
+                }
+            };
+        }
+
+        /** An already decoded stack: {@link #take} gathers from it. */
+        static Experts of(HloBuilder b, Value stacked) {
+            return new Experts() {
+                @Override
+                public long count() {
+                    return HloBuilder.dims(stacked)[0];
+                }
+
+                @Override
+                public Value all() {
+                    return stacked;
+                }
+
+                @Override
+                public Value take(Value indices) {
+                    return b.take(stacked, indices);
+                }
+            };
+        }
+    }
 
     /** Softmax over the last axis (max-subtracted, as {@code Ops.softmaxInPlace}). */
     public static Value softmax(HloBuilder b, Value x) {
@@ -299,24 +364,78 @@ public final class Moe {
             Value down,
             Gated act,
             Biases biases) {
+        return experts(
+                b,
+                impl,
+                x,
+                r,
+                gate == null ? null : Experts.of(b, gate),
+                Experts.of(b, up),
+                Experts.of(b, down),
+                act,
+                biases);
+    }
+
+    /** {@link #experts} on {@link Experts} stacks, SwiGLU. */
+    public static Value experts(
+            HloBuilder b, Impl impl, Value x, Routing r, Experts gate, Experts up, Experts down) {
+        return experts(b, impl, x, r, gate, up, down, SWIGLU, null);
+    }
+
+    /** {@link #experts} on {@link Experts} stacks, with another gated activation. */
+    public static Value experts(
+            HloBuilder b,
+            Impl impl,
+            Value x,
+            Routing r,
+            Experts gate,
+            Experts up,
+            Experts down,
+            Gated act) {
+        return experts(b, impl, x, r, gate, up, down, act, null);
+    }
+
+    /**
+     * {@link #experts} on {@link Experts} stacks: the gather form reads only the selected experts
+     * ({@link Experts#take}), the dense form all of them.
+     */
+    public static Value experts(
+            HloBuilder b,
+            Impl impl,
+            Value x,
+            Routing r,
+            Experts gate,
+            Experts up,
+            Experts down,
+            Gated act,
+            Biases biases) {
         long[] xd = HloBuilder.dims(x);
         long[] rd = HloBuilder.dims(r.experts());
-        long rows = xd[0], dim = xd[1], k = rd[1], experts = HloBuilder.dims(up)[0];
+        long rows = xd[0], dim = xd[1], k = rd[1], experts = up.count();
         if (impl == Impl.AUTO) {
             impl = rows * k < experts ? Impl.GATHER : Impl.DENSE;
         }
         return impl == Impl.GATHER
                 ? gathered(b, x, r, gate, up, down, rows, dim, k, act, biases)
-                : dense(b, x, r, gate, up, down, experts, act, biases);
+                : dense(
+                        b,
+                        x,
+                        r,
+                        gate == null ? null : gate.all(),
+                        up.all(),
+                        down.all(),
+                        experts,
+                        act,
+                        biases);
     }
 
     private static Value gathered(
             HloBuilder b,
             Value x,
             Routing r,
-            Value gate,
-            Value up,
-            Value down,
+            Experts gate,
+            Experts up,
+            Experts down,
             long rows,
             long dim,
             long k,
@@ -331,14 +450,14 @@ public final class Moe {
                         ? null
                         : b.dotGeneral(
                                 xk,
-                                f32(b, b.take(gate, idx)),
+                                f32(b, gate.take(idx)),
                                 batch,
                                 batch,
                                 new long[] {1},
                                 new long[] {2});
         Value u =
                 b.dotGeneral(
-                        xk, f32(b, b.take(up, idx)), batch, batch, new long[] {1}, new long[] {2});
+                        xk, f32(b, up.take(idx)), batch, batch, new long[] {1}, new long[] {2});
         if (biases != null) {
             g = b.add(g, f32(b, b.take(biases.gate(), idx)));
             u = b.add(u, f32(b, b.take(biases.up(), idx)));
@@ -346,7 +465,7 @@ public final class Moe {
         Value h = act.apply(b, g, u); // [T·K, Fe]
         Value o =
                 b.dotGeneral(
-                        h, f32(b, b.take(down, idx)), batch, batch, new long[] {1}, new long[] {2});
+                        h, f32(b, down.take(idx)), batch, batch, new long[] {1}, new long[] {2});
         if (biases != null) {
             o = b.add(o, f32(b, b.take(biases.down(), idx)));
         }
