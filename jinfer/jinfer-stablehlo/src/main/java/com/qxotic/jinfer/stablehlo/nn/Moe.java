@@ -19,7 +19,8 @@ import java.util.function.UnaryOperator;
  *       T·K} matrices read, {@code T·K} expert FFNs computed). Best for decode.
  *   <li>{@link Impl#DENSE}: runs every expert on every row and combines with a {@code [T, E]}
  *       weight matrix that is zero outside the top-k ({@code E} matrices read, {@code T·E} FFNs).
- *       Best once {@code T·K ≥ E} (prefill), where the gather would read more weight bytes.
+ *       It reads every expert once, so it wins only when the gather would read many times more
+ *       weight bytes ({@link Impl#AUTO}: {@code T·K > 2E}).
  * </ul>
  *
  * The kernel sums the experts of a row in expert order, these forms in route order (gather) or as
@@ -37,7 +38,12 @@ public final class Moe {
     public enum Impl {
         GATHER,
         DENSE,
-        /** {@link #GATHER} when {@code T·K < E}, else {@link #DENSE}. */
+        /**
+         * {@link #GATHER} when {@code T·K ≤ 2E}, else {@link #DENSE}. Measured on jaxlib, one
+         * {@code prefill_32} call (raw Q4_K_M, 12-08): at {@code T·K = E} (Qwen3.5-35B-A3B, 256
+         * experts top 8) the gather takes 65 s and 12 GB against 203 s and 27 GB; at {@code T·K =
+         * 4E} (Mellum, 64 top 8) 42 s and 23 GB against 49 s and 18 GB.
+         */
         AUTO
     }
 
@@ -413,7 +419,7 @@ public final class Moe {
         long[] rd = HloBuilder.dims(r.experts());
         long rows = xd[0], dim = xd[1], k = rd[1], experts = up.count();
         if (impl == Impl.AUTO) {
-            impl = rows * k < experts ? Impl.GATHER : Impl.DENSE;
+            impl = rows * k <= 2 * experts ? Impl.GATHER : Impl.DENSE;
         }
         return impl == Impl.GATHER
                 ? gathered(b, x, r, gate, up, down, rows, dim, k, act, biases)

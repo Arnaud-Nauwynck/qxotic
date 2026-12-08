@@ -13,6 +13,8 @@ import com.qxotic.jinfer.Views;
 import com.qxotic.jinfer.models.gemma4.Gemma4;
 import com.qxotic.jinfer.models.gemma4.Gemma4TinyModel;
 import com.qxotic.jinfer.models.llama.Llama;
+import com.qxotic.jinfer.stablehlo.program.ProgramManifest;
+import com.qxotic.jinfer.stablehlo.program.ProgramManifest.EntryPoint;
 import com.qxotic.toknroll.Tokenizer;
 import com.qxotic.toknroll.Vocabulary;
 import java.io.ByteArrayOutputStream;
@@ -22,6 +24,7 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.OptionalInt;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -155,6 +158,29 @@ class HloCheckToolTest {
         assertEquals("bf16", HloCheckTool.recordedVisionWeights(pkg));
         Files.writeString(pkg.resolve("export.json"), "{\"tool\": \"HloExportTool\"}");
         assertEquals(null, HloCheckTool.recordedVisionWeights(pkg));
+    }
+
+    @Test
+    void theJavaChunkDefaultsToTheLargestForwardEntry() {
+        assertEquals(32, HloCheckTool.prefillRows(manifest(entry(1), entry(8), entry(32))));
+        // draft / score entries are not how a prompt is read
+        assertEquals(
+                8,
+                HloCheckTool.prefillRows(
+                        manifest(
+                                entry(1),
+                                entry(8),
+                                new EntryPoint("score_64", 64, false, EntryPoint.Kind.SCORE))));
+        assertEquals(1, HloCheckTool.prefillRows(manifest(entry(1))));
+    }
+
+    private static EntryPoint entry(int rows) {
+        return new EntryPoint(
+                rows == 1 ? "decode" : "prefill_" + rows, rows, rows > 1, EntryPoint.Kind.FORWARD);
+    }
+
+    private static ProgramManifest manifest(EntryPoint... entries) {
+        return new ProgramManifest("test", 64, List.of(), List.of(), List.of(entries));
     }
 
     @Test

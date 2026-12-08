@@ -43,6 +43,7 @@ no backend involved:
 
 ```bash
 export JINFER_M2=/path/to/private/m2     # optional: build against a private Maven repository
+export JINFER_JAM=native                 # optional: jam kernels for the Java model (faster prefill; not for checks, below)
 jinfer/jinfer-stablehlo/tools/export.sh model.gguf --out exports \
     [--context 4096] [--prefill 32,128] [--weights f32|bf16|raw] [--draft 3] [--media 64,256] \
     [--entries] [--mmproj mmproj.gguf --vision 256,1024 [--vision-weights f16]] [--name N] [--force]
@@ -71,7 +72,12 @@ Memory on XLA CPU: the program decodes each matrix weight just before the layer 
 in f32 at a time. A PJRT CPU plugin built from current openxla/xla (PJRT 0.119) keeps that order.
 The pip `xla-cpu-pjrt` 0.0.1 wheel (`jota-backend-xla/tools/fetch-cpu-plugin.sh`) does not: it
 decodes everything up front, about 4 bytes per parameter (a 27B needs more than 125 GB). For large
-raw packages, set `JOTA_XLA_PLUGIN` to a locally built `pjrt_c_api_cpu_plugin.so`.
+raw packages, set `JOTA_XLA_PLUGIN` to a locally built `pjrt_c_api_cpu_plugin.so`. An exporter
+must go through `WeightValues.linear` for that order (`TinyExportsTest` checks every program).
+MoE decode steps gather the selected experts in their stored (quantized) form and decode only those
+(`WeightValues.experts`, `Moe.Experts`). An entry of `T` rows uses this gather form while
+`T·K ≤ 2E` (`Moe.Impl.AUTO`), else the dense form, which decodes the whole stack once and runs every
+expert on every row.
 
 `tools/export.sh check PACKAGE model.gguf [--backend xla|iree|interpreter|none] [--steps 16]
 [--media N [--mmproj mmproj.gguf]] [--write DIR] [--python-logits FILE] [--speculate D]` (`serve.HloCheckTool`) checks a package against the Java
@@ -87,6 +93,15 @@ model:
   rows when no mmproj is loaded: add `--mmproj mmproj.gguf` to load the Java model with its tower
   (not run: the rows are given). Without it, Gemma 4 gets a stand-in tower that is never called;
 - `--prompt-ids I,J,...` gives token ids instead of `--prompt` text;
+- `JINFER_JAM=native|vector` speeds up the Java prefill (LFM3-1.7B, 1576 tokens: 78 → 10 s) but the
+  jam kernels quantize the activations to int8 (`jam/PRECISION.md`, ~0.4–1% per dot): on a long
+  prompt the Java logits move by 0.5–2.4 (LFM3: 0.76 with jam, 0.0106 without, against the
+  package). Leave it unset when the numbers matter;
+- `--java-chunk N` feeds the prompt to the Java model in chunks of `N` rows. The default is the
+  package's largest prefill entry, the chunks the package reads; `--java-chunk 0` reads the prompt
+  in one Java batch. The Java model attends its current batch's K/V in f32 and earlier positions from
+  the f16 cache, so a 1564-token prompt in one Java batch differs from the package's 32-row chunks
+  by up to ~1.5 in the logits (Mellum, Gemma 4), while chunked Java and the package agree;
 - `--speculate D`, for a package exported with `--draft`: after the batches, `steps` tokens of
   greedy speculative decoding through the package's `draft_D` / `score_T` entries, and through the
   Java model's own loop when it has a draft head (both via `SpeculativeDecoding`). It fails when the

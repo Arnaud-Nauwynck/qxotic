@@ -134,6 +134,28 @@ class TinyExportsTest {
     }
 
     /**
+     * Every tiny program orders its weight decodes: matrix weights pass through an {@code
+     * optimization_barrier} with the activation before them ({@code WeightValues}). An exporter
+     * that multiplies by {@code w.get(...)} directly instead of {@code w.linear} leaves its decodes
+     * unordered, and XLA CPU then decodes every weight up front (gpt-oss-20b: 96 GB, 12-08).
+     */
+    @Test
+    void everyProgramOrdersItsWeightDecodes(@TempDir Path dir) throws Exception {
+        write(dir, false);
+        java.util.regex.Pattern ordering =
+                java.util.regex.Pattern.compile("optimization_barrier %arg[0-9]+, ");
+        List<String> few = new ArrayList<>();
+        for (Path pkg : packages(dir)) {
+            String text = Files.readString(pkg.resolve(ProgramPackage.PROGRAM_TEXT));
+            long n = ordering.matcher(text).results().count();
+            if (n < 20) {
+                few.add(pkg.getFileName() + ": " + n);
+            }
+        }
+        assertTrue(few.isEmpty(), "programs with fewer than 20 ordering barriers: " + few);
+    }
+
+    /**
      * Writes every tiny package into {@code dir} (each checked by the {@code Verifier}) and returns
      * the {@code sha256sum} lines of their {@code program.mlir}.
      */
