@@ -7,13 +7,19 @@ import com.qxotic.jinfer.LanguageModel;
 import com.qxotic.jinfer.Views;
 import com.qxotic.jinfer.chat.LoadedModel;
 import com.qxotic.jinfer.kernels.ModelLoader;
+import com.qxotic.jinfer.llm.Generator.Constraints;
+import com.qxotic.jinfer.llm.Sampler;
+import com.qxotic.jinfer.llm.SpeculativeDecoding;
+import com.qxotic.jinfer.llm.SpeculativeDecoding.SpeculationResult;
 import com.qxotic.jinfer.media.Media;
 import com.qxotic.jinfer.media.MediaProjector;
 import com.qxotic.jinfer.media.Multimodal;
+import com.qxotic.jinfer.models.gemma4.Gemma4;
 import com.qxotic.jinfer.models.qwen3.Qwen3;
 import com.qxotic.jinfer.stablehlo.program.ProgramManifest.EntryPoint;
 import com.qxotic.jinfer.stablehlo.program.ProgramPackage;
 import com.qxotic.jinfer.stablehlo.runtime.HloRunner;
+import com.qxotic.jota.memory.MemoryAllocators;
 import com.qxotic.jota.memory.MemoryView;
 import com.qxotic.toknroll.Tokenizer;
 import java.awt.image.BufferedImage;
@@ -21,18 +27,22 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.reflect.Constructor;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.imageio.ImageIO;
@@ -41,8 +51,9 @@ import javax.imageio.ImageIO;
  * Checks an exported package ({@link HloExportTool}) against the Java model it came from:
  *
  * <pre>
- * HloCheckTool PACKAGE MODEL.gguf [--backend xla|iree|interpreter|none] [--prompt TEXT]
- *              [--steps 16] [--min-agree 0.9] [--write DIR] [--python-logits FILE]
+ * HloCheckTool PACKAGE MODEL.gguf [--backend xla|iree|interpreter|none]
+ *              [--prompt TEXT | --prompt-ids I,J,...] [--steps 16] [--min-agree 0.9] [--media N]
+ *              [--write DIR] [--python-logits FILE] [--speculate D]
  * </pre>
  *
  * The Java model reads the encoded prompt as one batch, then {@code steps} of its own greedy tokens
@@ -55,7 +66,22 @@ import javax.imageio.ImageIO;
  * tools/run_package.py}) and {@code java-logits.f32} (each batch's last-row logits, f32 little
  * endian, what {@code run_package.py --logits} writes). {@code --python-logits FILE}: compares such
  * a file with the Java model as well (agreement and max |Δ| reported the same way). {@code
- * --backend none}: only the Java side (to write the files).
+ * --backend none}: only the Java side (to write the files). {@code --media N}: after the prompt, N
+ * seeded random rows ({@link #mediaRows}) as one bidirectional {@code Batch.embeddings} block on
+ * both sides, so the package's {@code embed_N} entries are compared too. A port that refuses
+ * embedding rows without a media tower (LFM2, Gemma 4: "no media encoder loaded") needs one on the
+ * Java side: {@code --media N --mmproj MMPROJ.gguf} loads the model with that mmproj as its {@code
+ * media} companion (the tower itself is not run: the rows are given); without {@code --mmproj},
+ * Gemma 4 gets a stand-in tower ({@link #withMediaStandIn}).
+ *
+ * <p>{@code --speculate D}, for a package with draft and score entries ({@code --draft} at export):
+ * after the batches, greedy speculative decoding of {@code steps} tokens after the prompt, through
+ * the package's {@code draft_D} / {@code score_T} entries ({@link HloLanguageModel#speculate}) and,
+ * when the Java model has a draft head, through its own loop ({@link SpeculativeDecoding}). Fails
+ * when a token emitted by the package is not its own greedy token (the audit tap), or when the
+ * package accepts no draft while the Java model accepts some (a wrong draft head). Its tokens are
+ * also compared with the Java model's plain greedy tokens (reported only: verify rows are a batch,
+ * so a near tie may flip).
  *
  * <p>Vision mode, {@code --mmproj MMPROJ.gguf} with {@code PACKAGE} a vision package ({@code
  * NAME.vision/}): the package's {@code vision_N} entries, run on {@code backend} with the mmproj's
@@ -63,7 +89,9 @@ import javax.imageio.ImageIO;
  * the port's Java tower (the model loaded with the mmproj as its {@code media} companion). Each
  * {@code --image} (a file ImageIO reads, or {@code WxH} for a synthetic image; default {@value
  * #DEFAULT_IMAGES}) is encoded by both; the exit status is 0 when every image's max |Δ| is within
- * {@code tolerance} (default 2e-3 for f32 weights, 2e-2 otherwise) of its largest |value|.
+ * {@code tolerance} (default 2e-3 for f32 weights, 2e-2 otherwise) of its largest |value|. The
+ * weight type comes from the package key when this code would write the same one, else from the
+ * package's {@code export.json} ({@code visionWeights}).
  */
 public final class HloCheckTool {
 
@@ -72,8 +100,9 @@ public final class HloCheckTool {
     static final String USAGE =
             """
             usage: HloCheckTool PACKAGE MODEL.gguf [--backend xla|iree|interpreter|none]
-                     [--prompt TEXT] [--steps 16] [--min-agree 0.9] [--write DIR]
-                     [--python-logits FILE]
+                     [--prompt TEXT | --prompt-ids 1,2,3] [--steps 16] [--min-agree 0.9]
+                     [--media N [--mmproj MMPROJ.gguf]] [--write DIR] [--python-logits FILE]
+                     [--speculate D]
                    HloCheckTool PACKAGE.vision MODEL.gguf --mmproj MMPROJ.gguf
                      [--backend xla|iree|interpreter] [--image FILE|WxH]... [--tolerance T]\
             """;
@@ -93,6 +122,12 @@ public final class HloCheckTool {
     }
 
     public static int run(String[] argv, PrintStream out, PrintStream err) throws Exception {
+        return run(argv, out, err, null);
+    }
+
+    /** {@link #run(String[], PrintStream, PrintStream)} with the port given {@code tokenizer}. */
+    static int run(String[] argv, PrintStream out, PrintStream err, Tokenizer tokenizer)
+            throws Exception {
         if (argv.length == 0 || argv[0].equals("--help") || argv[0].equals("-h")) {
             out.println(USAGE);
             return argv.length == 0 ? 2 : 0;
@@ -100,7 +135,9 @@ public final class HloCheckTool {
         Path pkgDir = null, gguf = null, write = null, pythonLogits = null, mmproj = null;
         List<String> images = new ArrayList<>();
         double tolerance = Double.NaN;
+        int media = 0, speculate = -1; // -1: no --speculate
         String backend = "xla", prompt = "The three primary colors are red,";
+        int[] promptIds = null;
         int steps = 16;
         double minAgree = 0.9;
         try {
@@ -109,6 +146,11 @@ public final class HloCheckTool {
                 switch (a) {
                     case "--backend" -> backend = argv[++i];
                     case "--prompt" -> prompt = argv[++i];
+                    case "--prompt-ids" ->
+                            promptIds =
+                                    java.util.Arrays.stream(argv[++i].split(","))
+                                            .mapToInt(t -> Integer.parseInt(t.trim()))
+                                            .toArray();
                     case "--steps" -> steps = Integer.parseInt(argv[++i]);
                     case "--min-agree" -> minAgree = Double.parseDouble(argv[++i]);
                     case "--write" -> write = Path.of(argv[++i]);
@@ -116,6 +158,8 @@ public final class HloCheckTool {
                     case "--mmproj" -> mmproj = Path.of(argv[++i]);
                     case "--image" -> images.add(argv[++i]);
                     case "--tolerance" -> tolerance = Double.parseDouble(argv[++i]);
+                    case "--media" -> media = Integer.parseInt(argv[++i]);
+                    case "--speculate" -> speculate = Integer.parseInt(argv[++i]);
                     default -> {
                         if (a.startsWith("-")) {
                             throw new IllegalArgumentException("unexpected argument " + a);
@@ -132,10 +176,30 @@ public final class HloCheckTool {
             if (pkgDir == null || gguf == null) {
                 throw new IllegalArgumentException("needs PACKAGE and MODEL.gguf");
             }
+            if (media < 0) {
+                throw new IllegalArgumentException("--media " + media);
+            }
+            if (media > 0 && (write != null || pythonLogits != null)) {
+                throw new IllegalArgumentException(
+                        "--media: no --write / --python-logits (feed.txt has no rows)");
+            }
+            if (media > 0 && (!images.isEmpty() || !Double.isNaN(tolerance))) {
+                throw new IllegalArgumentException(
+                        "--media: no --image / --tolerance (vision mode options)");
+            }
+            if (speculate != -1
+                    && (speculate < 1
+                            || speculate > 8
+                            || media > 0
+                            || mmproj != null
+                            || backend.equals("none"))) {
+                throw new IllegalArgumentException(
+                        "--speculate D: D in 1..8, with a backend, no --media or --mmproj");
+            }
             if (mmproj == null && (!images.isEmpty() || !Double.isNaN(tolerance))) {
                 throw new IllegalArgumentException("--image and --tolerance need --mmproj");
             }
-            if (mmproj != null && backend.equals("none")) {
+            if (mmproj != null && media == 0 && backend.equals("none")) {
                 throw new IllegalArgumentException("--mmproj needs a backend");
             }
             for (String image : images) {
@@ -148,7 +212,7 @@ public final class HloCheckTool {
             err.println(USAGE);
             return 2;
         }
-        if (mmproj != null) {
+        if (mmproj != null && media == 0) {
             if (images.isEmpty()) {
                 images = List.of(DEFAULT_IMAGES.split(", "));
             }
@@ -156,6 +220,7 @@ public final class HloCheckTool {
                 MediaProjector<Media.Image> java = javaTower(gguf, mmproj, arena);
                 return checkVision(
                                 ProgramPackage.read(pkgDir),
+                                recordedVisionWeights(pkgDir),
                                 mmproj,
                                 java,
                                 backend,
@@ -173,23 +238,35 @@ public final class HloCheckTool {
         List<int[]> batches = new ArrayList<>();
         List<float[]> java = new ArrayList<>();
         List<float[]> hlo = new ArrayList<>();
+        boolean speculative = true;
         try (Arena arena = Arena.ofShared()) {
-            Loaded loaded = load(gguf, arena);
-            int[] encoded = loaded.tokenizer().encodeToArray(prompt);
-            if (encoded.length + steps > ctx) {
-                throw new IllegalArgumentException(
-                        "prompt + steps " + (encoded.length + steps) + " > context " + ctx);
+            Loaded loaded = load(gguf, arena, tokenizer, media > 0 ? mmproj : null);
+            if (media > 0 && mmproj == null) {
+                loaded = withMediaStandIn(loaded);
             }
+            int[] encoded =
+                    promptIds != null ? promptIds : loaded.tokenizer().encodeToArray(prompt);
+            if (encoded.length + media + steps > ctx) {
+                throw new IllegalArgumentException(
+                        "prompt + media + steps "
+                                + (encoded.length + media + steps)
+                                + " > context "
+                                + ctx);
+            }
+            int batchCapacity = Math.max(32, Math.max(encoded.length, media));
+            // batch 1 is the media rows (its int[] only gives the row count)
+            MemoryView<MemorySegment> rows =
+                    media == 0 ? null : mediaRows(arena, media, loaded.dim());
+            int total = steps + 1 + (media > 0 ? 1 : 0);
             batches.add(encoded);
             long t0 = System.nanoTime();
-            try (ContextState s = loaded.model().newState(ctx, Math.max(32, encoded.length))) {
-                for (int i = 0; i <= steps; i++) {
-                    int[] b = batches.get(i);
-                    ingest(loaded.model(), s, b);
+            try (ContextState s = loaded.model().newState(ctx, batchCapacity)) {
+                for (int i = 0; i < total; i++) {
+                    ingest(loaded.model(), s, batches.get(i), i == 1 ? rows : null);
                     float[] l = logits(loaded.model(), s);
                     java.add(l);
-                    if (i < steps) {
-                        batches.add(new int[] {argmax(l)});
+                    if (i + 1 < total) {
+                        batches.add(i == 0 && media > 0 ? new int[media] : new int[] {argmax(l)});
                     }
                 }
             }
@@ -204,9 +281,9 @@ public final class HloCheckTool {
                 HloLanguageModel<HloPackages.PackagedConfiguration> m =
                         HloPackages.open(pkgDir, gguf, backend, arena);
                 long t2 = System.nanoTime();
-                try (ContextState s = m.newState(ctx, Math.max(32, encoded.length))) {
-                    for (int[] b : batches) {
-                        ingest(m, s, b);
+                try (ContextState s = m.newState(ctx, batchCapacity)) {
+                    for (int i = 0; i < batches.size(); i++) {
+                        ingest(m, s, batches.get(i), i == 1 ? rows : null);
                         hlo.add(logits(m, s));
                     }
                 }
@@ -218,6 +295,23 @@ public final class HloCheckTool {
                         (t2 - t1) / 1e9,
                         batches.size(),
                         (t3 - t2) / 1e9);
+                if (speculate > 0) {
+                    int[] greedy = new int[steps];
+                    for (int i = 0; i < steps; i++) {
+                        greedy[i] = argmax(java.get(i));
+                    }
+                    speculative =
+                            checkSpeculation(
+                                    loaded.model(),
+                                    m,
+                                    encoded,
+                                    greedy,
+                                    speculate,
+                                    ctx,
+                                    batchCapacity,
+                                    backend,
+                                    out);
+                }
             }
             if (write != null) {
                 Files.createDirectories(write);
@@ -238,7 +332,7 @@ public final class HloCheckTool {
                 out.println("wrote " + write.resolve("feed.txt") + ", java-logits.f32");
             }
         }
-        boolean ok = true;
+        boolean ok = speculative;
         if (!hlo.isEmpty()) {
             Agreement a = compare(java, hlo, batches, out, backend);
             ok &= a.fraction() >= minAgree;
@@ -253,6 +347,110 @@ public final class HloCheckTool {
             ok &= a.fraction() >= minAgree;
         }
         return ok ? 0 : 1;
+    }
+
+    /**
+     * Greedy speculative decoding of {@code greedy.length} tokens after {@code prompt}: the package
+     * {@code hlo} through its draft and score entries, and the Java model when it has a draft head.
+     * {@code greedy}: the Java model's plain greedy tokens after the prompt. True when every token
+     * the package emits is its own greedy token, and it accepts drafts when the Java model does.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static boolean checkSpeculation(
+            LanguageModel<?, ?, ?> javaModel,
+            HloLanguageModel<?> hlo,
+            int[] prompt,
+            int[] greedy,
+            int depth,
+            int ctx,
+            int batchCapacity,
+            String backend,
+            PrintStream out) {
+        if (!hlo.speculationReady()) {
+            out.println(
+                    "speculate: the package has no draft entries, score entries or checkpoints"
+                            + " (export with --draft D)");
+            return false;
+        }
+        Constraints limit = new Constraints(greedy.length, Duration.ZERO, Set.of());
+        SpeculationResult java = null;
+        long t0 = System.nanoTime();
+        if (javaModel instanceof SpeculativeDecoding<?> sd && sd.speculationReady()) {
+            try (ContextState s = javaModel.newState(ctx, batchCapacity)) {
+                ingest(javaModel, s, prompt, null);
+                java =
+                        ((SpeculativeDecoding) sd)
+                                .speculate(s, Sampler.ARGMAX, limit, depth, null, null);
+            }
+        }
+        long t1 = System.nanoTime();
+        int[] violations = {0};
+        SpeculationResult actual;
+        try (HloLanguageModel.State s = hlo.newState(ctx, batchCapacity)) {
+            hlo.ingest(s, Batch.prefill(prompt));
+            actual =
+                    hlo.speculate(
+                            s,
+                            Sampler.ARGMAX,
+                            limit,
+                            depth,
+                            null,
+                            (token, argmax) -> violations[0] += token == argmax ? 0 : 1);
+        }
+        long t2 = System.nanoTime();
+        int[] a = actual.emitted().toArray();
+        out.printf(
+                Locale.ROOT,
+                "speculate %d on %s: %d tokens, drafted %d, accepted %d (%.0f%%), %d calls, %.1f s;"
+                        + " tokens not its own greedy token: %d%n",
+                depth,
+                backend,
+                a.length,
+                actual.drafted(),
+                actual.accepted(),
+                percent(actual.accepted(), actual.drafted()),
+                actual.forwards(),
+                (t2 - t1) / 1e9,
+                violations[0]);
+        out.printf(
+                Locale.ROOT,
+                "  same tokens as java plain greedy: %d/%d%n",
+                samePrefix(a, greedy),
+                greedy.length);
+        boolean ok = violations[0] == 0;
+        if (java == null) {
+            out.println("  java: no draft head (the speculative loop is not compared)");
+        } else {
+            int[] e = java.emitted().toArray();
+            out.printf(
+                    Locale.ROOT,
+                    "  java speculate: drafted %d, accepted %d (%.0f%%), %d calls, %.1f s; same"
+                            + " tokens as the package: %d/%d%n",
+                    java.drafted(),
+                    java.accepted(),
+                    percent(java.accepted(), java.drafted()),
+                    java.forwards(),
+                    (t1 - t0) / 1e9,
+                    samePrefix(a, e),
+                    e.length);
+            if (java.accepted() > 0 && actual.accepted() == 0) {
+                out.println("  the package accepts no draft, the Java model does: draft head");
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    private static double percent(int part, int whole) {
+        return whole == 0 ? 0 : 100.0 * part / whole;
+    }
+
+    private static int samePrefix(int[] a, int[] b) {
+        int n = 0;
+        while (n < Math.min(a.length, b.length) && a[n] == b[n]) {
+            n++;
+        }
+        return n;
     }
 
     private static Agreement compare(
@@ -311,6 +509,40 @@ public final class HloCheckTool {
             PrintStream out,
             Arena arena)
             throws IOException {
+        return checkVision(pkg, null, mmproj, java, backend, images, tolerance, out, arena);
+    }
+
+    /**
+     * The vision weight type {@code HloExportTool} recorded in {@code dir/export.json} ({@code
+     * visionWeights}), or null (no such file or field).
+     */
+    static String recordedVisionWeights(Path dir) throws IOException {
+        Path json = dir.resolve("export.json");
+        if (!Files.isRegularFile(json)) {
+            return null;
+        }
+        java.util.regex.Matcher m =
+                java.util.regex.Pattern.compile("\"visionWeights\"\\s*:\\s*\"(\\w+)\"")
+                        .matcher(Files.readString(json));
+        return m.find() ? m.group(1) : null;
+    }
+
+    /**
+     * As {@link #checkVision(ProgramPackage, Path, MediaProjector, String, List, double,
+     * PrintStream, Arena)}; {@code recorded}: the weight type the export recorded (null: none),
+     * used when the key matches no weight type, as it does after any rebuild of the code.
+     */
+    static boolean checkVision(
+            ProgramPackage pkg,
+            String recorded,
+            Path mmproj,
+            MediaProjector<Media.Image> java,
+            String backend,
+            List<String> images,
+            double tolerance,
+            PrintStream out,
+            Arena arena)
+            throws IOException {
         int[] patches =
                 pkg.model().manifest().entries(EntryPoint.Kind.VISION).stream()
                         .mapToInt(EntryPoint::rows)
@@ -342,6 +574,10 @@ public final class HloCheckTool {
                         ? "key differs from this mmproj's export by this code (other mmproj, or"
                                 + " other code)"
                         : "key matches this mmproj, weights " + weights);
+        if (weights == null && recorded != null) {
+            weights = recorded;
+            out.printf("  export.json: weights %s%n", weights);
+        }
         if (Double.isNaN(tolerance)) {
             tolerance = "f32".equals(weights) ? 2e-3 : 2e-2;
         }
@@ -485,27 +721,119 @@ public final class HloCheckTool {
     }
 
     /** The Java model and its tokenizer, as the port loads them. */
-    record Loaded(LanguageModel<?, ?, ?> model, Tokenizer tokenizer) {}
+    record Loaded(LanguageModel<?, ?, ?> model, Tokenizer tokenizer, int dim) {}
 
-    static Loaded load(Path gguf, Arena arena) throws IOException {
+    static Loaded load(Path gguf, Arena arena, Tokenizer tokenizer) throws IOException {
+        return load(gguf, arena, tokenizer, null);
+    }
+
+    /**
+     * {@link #load(Path, Arena, Tokenizer)} with {@code mmproj} (if not null) as the media
+     * companion.
+     */
+    static Loaded load(Path gguf, Arena arena, Tokenizer tokenizer, Path mmproj)
+            throws IOException {
         try (FileChannel channel = FileChannel.open(gguf, StandardOpenOption.READ)) {
             GGUF g = ModelLoader.readGguf(channel, gguf.getFileName().toString());
             String arch = g.getString("general.architecture");
-            if (arch.equals("qwen3")) {
-                Qwen3 m = Qwen3.loadModel(channel, g, arena, null);
-                return new Loaded(m, m.tokenizer());
+            if (arch.equals("qwen3") && mmproj == null) {
+                Qwen3 m = Qwen3.loadModel(channel, g, arena, tokenizer);
+                return new Loaded(m, m.tokenizer(), dim(g, arch));
             }
             LoadedModel<?> l =
                     HloModelProvider.port(arch)
-                            .loadLanguage(channel, g, gguf, arena, Map.of(), null);
-            return new Loaded(l.model(), l.tokenizer());
+                            .loadLanguage(
+                                    channel,
+                                    g,
+                                    gguf,
+                                    arena,
+                                    mmproj == null ? Map.of() : Map.of("media", mmproj),
+                                    tokenizer);
+            return new Loaded(l.model(), l.tokenizer(), dim(g, arch));
         }
     }
 
+    /**
+     * {@code loaded} itself, except for a Gemma 4 without media towers: the same model (same
+     * configuration and weights, {@code loaded}'s tokenizer, whose {@code <pad>} the media rows'
+     * per-layer inputs use) with a stand-in image tower that throws if used. {@code Gemma4.forward}
+     * refuses embedding rows without a tower ("no media encoder loaded"), although its embedding
+     * path never calls the tower: rows in, logits out. The port has no public way to attach one
+     * without an mmproj, so this uses the private constructor, as {@code Gemma4HloMediaTest} does.
+     */
+    static Loaded withMediaStandIn(Loaded loaded) {
+        if (!(loaded.model() instanceof Gemma4 g)) {
+            return loaded;
+        }
+        MediaProjector<Media.Image> tower =
+                new MediaProjector<>() {
+                    @Override
+                    public int positions(Media.Image media) {
+                        throw new UnsupportedOperationException("stand-in tower (HloCheckTool)");
+                    }
+
+                    @Override
+                    public void project(
+                            Media.Image media, int maxChunkSize, Consumer<MemoryView<?>> sink) {
+                        throw new UnsupportedOperationException("stand-in tower (HloCheckTool)");
+                    }
+                };
+        try {
+            for (Constructor<?> c : Gemma4.class.getDeclaredConstructors()) {
+                Class<?>[] p = c.getParameterTypes();
+                if (p.length == 5 && p[3] == Gemma4.Towers.class) {
+                    c.setAccessible(true);
+                    Gemma4 m =
+                            (Gemma4)
+                                    c.newInstance(
+                                            g.configuration(),
+                                            loaded.tokenizer(),
+                                            g.weights(),
+                                            new Gemma4.Towers(tower, null),
+                                            null);
+                    return new Loaded(m, loaded.tokenizer(), loaded.dim());
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw new IllegalStateException("cannot attach a stand-in tower to Gemma4", e);
+        }
+        throw new IllegalStateException(
+                "Gemma4 has no (configuration, ..., towers, mtp) constructor");
+    }
+
+    /**
+     * Ingests the tokens {@code b}, or, when {@code rows} is given, those {@code b.length} media
+     * rows as one bidirectional block.
+     */
     @SuppressWarnings("unchecked")
-    private static void ingest(LanguageModel<?, ?, ?> m, ContextState s, int[] b) {
+    private static void ingest(
+            LanguageModel<?, ?, ?> m, ContextState s, int[] b, MemoryView<MemorySegment> rows) {
         ((LanguageModel<?, ?, ContextState>) m)
-                .ingest(s, b.length == 1 ? Batch.step(b[0]) : Batch.prefill(b));
+                .ingest(
+                        s,
+                        rows != null
+                                ? Batch.embeddings(rows, b.length)
+                                : b.length == 1 ? Batch.step(b[0]) : Batch.prefill(b));
+    }
+
+    /** {@code count} rows of width {@code dim}: N(0, 1/4), seeded, as a projector's output. */
+    static MemoryView<MemorySegment> mediaRows(Arena arena, int count, int dim) {
+        if (dim <= 0) {
+            throw new IllegalArgumentException("the GGUF gives no embedding_length");
+        }
+        java.util.Random r = new java.util.Random(11);
+        float[] v = new float[count * dim];
+        for (int i = 0; i < v.length; i++) {
+            v[i] = (float) (r.nextGaussian() * 0.5);
+        }
+        MemoryView<MemorySegment> view =
+                Views.allocateF32(MemoryAllocators.ofArena(arena), count, dim);
+        Views.copyFromArray(view, 0, v, 0, v.length, "rows");
+        return view;
+    }
+
+    private static int dim(GGUF g, String arch) {
+        return g.getValueOrDefault(int.class, arch + ".embedding_length", 0);
     }
 
     @SuppressWarnings("unchecked")

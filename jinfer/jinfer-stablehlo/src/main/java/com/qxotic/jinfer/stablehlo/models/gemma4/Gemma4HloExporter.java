@@ -569,16 +569,16 @@ public final class Gemma4HloExporter {
                         rd[0],
                         rd[1]);
         r = new Moe.Routing(b.mul(r.weights(), scale), r.experts());
-        Value gateUp = w.get(p + "ffn_gate_up_exps.weight"); // [E, 2Fe, D]
+        Moe.Experts gateUp = w.experts(p + "ffn_gate_up_exps.weight"); // [E, 2Fe, D]
         Value routed =
                 Moe.experts(
                         b,
                         options.moe(),
                         input,
                         r,
-                        b.sliceAxis(gateUp, 1, 0, fe),
-                        b.sliceAxis(gateUp, 1, fe, 2L * fe),
-                        w.get(p + "ffn_down_exps.weight"),
+                        gateUp.map(v -> b.sliceAxis(v, 1, 0, fe)),
+                        gateUp.map(v -> b.sliceAxis(v, 1, fe, 2L * fe)),
+                        w.experts(p + "ffn_down_exps.weight"),
                         rational()
                                 ? (bb, g, u) -> Activations.geluMultiply(bb, g, u, true)
                                 : Moe.GEGLU);

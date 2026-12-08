@@ -47,6 +47,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Opt-in ({@code -Dstablehlo.exportDir=DIR}): every exporter's program for the tiny random
@@ -54,7 +55,11 @@ import org.junit.jupiter.api.Test;
  * {@code DIR/tiny-<arch>-<variant>/} (context 64, decode + prefill_8), so every exporter has a
  * program on disk, real checkpoint or not: golden files to diff when the exporters or the block
  * library change, and small inputs for {@code iree-compile} / jaxlib smoke runs. Also writes {@code
- * DIR/tiny-sha256.txt}: {@code sha256(program.mlir)} per package, the file to commit or compare.
+ * DIR/tiny-sha256.txt}: {@code sha256(program.mlir)} per package, and {@code
+ * DIR/tiny-<arch>-<variant>.synthetic.gguf}: random weights for the package ({@link SyntheticGguf},
+ * seed {@link #SEED}), so {@code tools/run_package.py} runs it end to end. {@link
+ * #programsMatchTheCommittedHashes} (always on) compares the same hashes with the committed {@link
+ * #GOLDEN}.
  *
  * <p>The configurations are the parity tests' (package-private, read by reflection), so what is
  * exported here is what those tests check against the Java models.
@@ -64,12 +69,75 @@ class TinyExportsTest {
     private static final int CONTEXT = 64;
     private static final int[] ROWS = {1, 8};
 
+    /** The committed hashes, relative to the module directory. */
+    static final Path GOLDEN =
+            Path.of("src/test/resources/com/qxotic/jinfer/stablehlo/serve/tiny-sha256.txt");
+
     @Test
     void exportsEveryArchitecture() throws Exception {
         String out = System.getProperty("stablehlo.exportDir");
         assumeTrue(out != null && !out.isBlank(), "no -Dstablehlo.exportDir");
         Path dir = Path.of(out);
         Files.createDirectories(dir);
+        Files.write(dir.resolve("tiny-sha256.txt"), write(dir, true));
+        for (Path pkg : packages(dir)) {
+            Path gguf = dir.resolve(pkg.getFileName() + ".synthetic.gguf");
+            Files.deleteIfExists(gguf); // a rerun replaces it (the GGUF writer does not)
+            SyntheticGguf.write(ProgramPackage.read(pkg).model().manifest(), SEED, gguf);
+        }
+    }
+
+    /** The seed of the {@code tiny-*.synthetic.gguf} files the opt-in export writes. */
+    static final long SEED = 1;
+
+    /** The {@code tiny-*} package directories in {@code dir}, sorted. */
+    static List<Path> packages(Path dir) throws java.io.IOException {
+        try (var list = Files.list(dir)) {
+            return list.filter(p -> p.getFileName().toString().startsWith("tiny-"))
+                    .filter(ProgramPackage::exists)
+                    .sorted()
+                    .toList();
+        }
+    }
+
+    /**
+     * Every tiny program hashes as committed in {@link #GOLDEN}: an exporter or block-library
+     * change that alters a program shows here, by package. After an intended change, {@code
+     * -Dstablehlo.tiny.update=true} rewrites the file (then review its diff).
+     */
+    @Test
+    void programsMatchTheCommittedHashes(@TempDir Path dir) throws Exception {
+        List<String> sums = write(dir, false);
+        if (Boolean.getBoolean("stablehlo.tiny.update")) {
+            Files.write(GOLDEN, sums);
+            System.out.println("wrote " + GOLDEN.toAbsolutePath());
+            return;
+        }
+        assertTrue(
+                Files.isRegularFile(GOLDEN), "no " + GOLDEN + " (run from the module directory)");
+        List<String> golden = Files.readAllLines(GOLDEN);
+        List<String> changed = new ArrayList<>(sums);
+        changed.removeAll(golden);
+        List<String> gone = new ArrayList<>(golden);
+        gone.removeAll(sums);
+        assertTrue(
+                changed.isEmpty() && gone.isEmpty(),
+                "tiny programs differ from "
+                        + GOLDEN
+                        + "\n  now:      "
+                        + String.join("\n            ", changed)
+                        + "\n  expected: "
+                        + String.join("\n            ", gone)
+                        + "\n"
+                        + "if intended: mvn test -Dtest=TinyExportsTest"
+                        + " -Dstablehlo.tiny.update=true");
+    }
+
+    /**
+     * Writes every tiny package into {@code dir} (each checked by the {@code Verifier}) and returns
+     * the {@code sha256sum} lines of their {@code program.mlir}.
+     */
+    static List<String> write(Path dir, boolean verbose) throws Exception {
         Map<String, Supplier<Exported>> all = exports();
         List<String> sums = new ArrayList<>();
         for (Map.Entry<String, Supplier<Exported>> e : all.entrySet()) {
@@ -94,11 +162,13 @@ class TinyExportsTest {
                             + "  tiny-"
                             + e.getKey()
                             + "/program.mlir");
-            System.out.printf(
-                    "tiny-%s: %s, %d bytes of MLIR%n",
-                    e.getKey(), x.model().manifest().architecture(), text.length);
+            if (verbose) {
+                System.out.printf(
+                        "tiny-%s: %s, %d bytes of MLIR%n",
+                        e.getKey(), x.model().manifest().architecture(), text.length);
+            }
         }
-        Files.write(dir.resolve("tiny-sha256.txt"), sums);
+        return sums;
     }
 
     /** A program and the configuration it came from. */

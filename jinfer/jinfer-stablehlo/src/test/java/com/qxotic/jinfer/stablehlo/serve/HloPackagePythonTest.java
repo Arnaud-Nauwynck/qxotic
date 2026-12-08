@@ -14,6 +14,7 @@ import com.qxotic.jinfer.Views;
 import com.qxotic.jinfer.chat.LoadedModel;
 import com.qxotic.jinfer.chat.Models;
 import com.qxotic.jinfer.kernels.ModelLoader;
+import com.qxotic.jinfer.stablehlo.program.ProgramPackage;
 import com.qxotic.jinfer.stablehlo.runtime.IreeHloRunner;
 import com.qxotic.jota.memory.MemoryView;
 import com.qxotic.jota.runtime.iree.IreeConfig;
@@ -108,6 +109,60 @@ class HloPackagePythonTest {
         assertTrue(r.maxDiffProgram < 1e-5, "vs the interpreter " + r.maxDiffProgram);
         assertTrue(r.maxDiff < tol, "vs Java " + r.maxDiff);
         assertEquals(r.batches, r.agree, "top-1");
+    }
+
+    /**
+     * Every exporter's tiny package ({@link TinyExportsTest}) on random weights ({@link
+     * SyntheticGguf}): run_package.py against the same package on the jota interpreter, batch by
+     * batch (padded prefill, full prefill, two steps). This runs each family's exported files on an
+     * outside runtime; the parity tests compare the same programs with the Java models.
+     */
+    @ParameterizedTest
+    @EnumSource(PythonBackend.class)
+    void everyTinyPackageMatchesTheInterpreter(PythonBackend backend) throws Exception {
+        String python = backend.python();
+        Path tiny = Files.createDirectories(dir.resolve("tiny"));
+        TinyExportsTest.write(tiny, false);
+        List<String> failed = new ArrayList<>();
+        for (Path pkg : TinyExportsTest.packages(tiny)) {
+            ProgramPackage p = ProgramPackage.read(pkg);
+            Path gguf = tiny.resolve(pkg.getFileName() + ".synthetic.gguf");
+            SyntheticGguf.write(p.model().manifest(), 7, gguf);
+            List<int[]> batches = SyntheticGgufTest.feed(p.vocabularySize());
+            List<float[]> want = new ArrayList<>();
+            try (Arena arena = Arena.ofShared()) {
+                var runner = HloPackages.open(pkg, gguf, "interpreter", arena).runner();
+                for (int[] b : batches) {
+                    want.add(runner.forward(b));
+                }
+            }
+            Path logitsFile = tiny.resolve(pkg.getFileName() + ".f32");
+            run(pythonCommand(python, backend, pkg, gguf, logitsFile, batches));
+            FloatBufferReader got = new FloatBufferReader(Files.readAllBytes(logitsFile));
+            int vocab = p.vocabularySize();
+            assertEquals((long) batches.size() * vocab * Float.BYTES, got.bytes(), pkg + " size");
+            double maxDiff = 0, maxAbs = 0;
+            int agree = 0;
+            for (int i = 0; i < batches.size(); i++) {
+                float[] row = got.row(i, vocab);
+                for (int v = 0; v < vocab; v++) {
+                    maxDiff = Math.max(maxDiff, Math.abs(want.get(i)[v] - row[v]));
+                    maxAbs = Math.max(maxAbs, Math.abs(want.get(i)[v]));
+                }
+                agree += argmax(want.get(i)) == argmax(row) ? 1 : 0;
+            }
+            String line =
+                    String.format(
+                            "%s on %s: top-1 %d/%d, max |Δ| %.2e of %.2f",
+                            pkg.getFileName(), backend, agree, batches.size(), maxDiff, maxAbs);
+            System.out.println(line);
+            // 5e-4, as the parity tests' XLA tolerance: Gemma 4's scale-1 attention amplifies
+            // rounding (jaxlib 3.6e-4 of 1.42 there; every other family within 4e-5)
+            if (maxDiff > 5e-4 * Math.max(1, maxAbs) || agree != batches.size()) {
+                failed.add(line);
+            }
+        }
+        assertEquals(List.of(), failed);
     }
 
     /**
@@ -286,22 +341,7 @@ class HloPackagePythonTest {
         }
 
         Path logitsFile = dir.resolve("python-logits.f32");
-        List<String> command =
-                new ArrayList<>(
-                        List.of(
-                                python,
-                                TOOL.toAbsolutePath().toString(),
-                                pkgDir.toString(),
-                                file.toString(),
-                                "--backend",
-                                backend.name().toLowerCase(java.util.Locale.ROOT),
-                                "--logits",
-                                logitsFile.toString()));
-        for (int[] b : batches) {
-            command.add("--feed");
-            command.add(IntStream.of(b).mapToObj(String::valueOf).collect(Collectors.joining(",")));
-        }
-        String log = run(command);
+        String log = run(pythonCommand(python, backend, pkgDir, file, logitsFile, batches));
 
         FloatBufferReader actual = new FloatBufferReader(Files.readAllBytes(logitsFile));
         int vocab = expected.get(0).length;
@@ -323,6 +363,32 @@ class HloPackagePythonTest {
         }
         return new Result(
                 batches.size(), agree, maxDiff, maxDiffProgram, pkgDir, log, batches, got);
+    }
+
+    /** run_package.py on {@code pkgDir} and {@code gguf}, one {@code --feed} per batch. */
+    private static List<String> pythonCommand(
+            String python,
+            PythonBackend backend,
+            Path pkgDir,
+            Path gguf,
+            Path logitsFile,
+            List<int[]> batches) {
+        List<String> command =
+                new ArrayList<>(
+                        List.of(
+                                python,
+                                TOOL.toAbsolutePath().toString(),
+                                pkgDir.toString(),
+                                gguf.toString(),
+                                "--backend",
+                                backend.name().toLowerCase(java.util.Locale.ROOT),
+                                "--logits",
+                                logitsFile.toString()));
+        for (int[] b : batches) {
+            command.add("--feed");
+            command.add(IntStream.of(b).mapToObj(String::valueOf).collect(Collectors.joining(",")));
+        }
+        return command;
     }
 
     private static String run(List<String> command) throws Exception {

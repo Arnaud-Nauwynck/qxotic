@@ -335,8 +335,8 @@ public final class NemotronHHloExporter {
                         h,
                         new Moe.Routing(weights, r.experts()),
                         null,
-                        w.get(p + "ffn_up_exps.weight"),
-                        w.get(p + "ffn_down_exps.weight"),
+                        w.experts(p + "ffn_up_exps.weight"),
+                        w.experts(p + "ffn_down_exps.weight"),
                         Moe.RELU_SQR);
         if (has(p + "ffn_up_shexp.weight")) {
             Value s = Moe.RELU_SQR.apply(b, null, w.linear(p + "ffn_up_shexp.weight", h));

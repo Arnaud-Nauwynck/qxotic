@@ -66,15 +66,34 @@ and `gemma4uv`.
 Settings mean what the `jinfer.hlo.*` properties mean to `HloModelProvider`. With `--weights raw`
 the package is tied to the GGUF's quantization types.
 
+Memory on XLA CPU: the program decodes each matrix weight just before the layer that uses it
+(`program.WeightValues`, ordered by `optimization_barrier`), so only about one layer's weights are
+in f32 at a time. A PJRT CPU plugin built from current openxla/xla (PJRT 0.119) keeps that order.
+The pip `xla-cpu-pjrt` 0.0.1 wheel (`jota-backend-xla/tools/fetch-cpu-plugin.sh`) does not: it
+decodes everything up front, about 4 bytes per parameter (a 27B needs more than 125 GB). For large
+raw packages, set `JOTA_XLA_PLUGIN` to a locally built `pjrt_c_api_cpu_plugin.so`.
+
 `tools/export.sh check PACKAGE model.gguf [--backend xla|iree|interpreter|none] [--steps 16]
-[--write DIR] [--python-logits FILE]` (`serve.HloCheckTool`) checks a package against the Java
+[--media N [--mmproj mmproj.gguf]] [--write DIR] [--python-logits FILE] [--speculate D]` (`serve.HloCheckTool`) checks a package against the Java
 model:
 
 - the Java model is teacher-forced on its own greedy tokens, and the package (on the backend, GGUF
   weights, no model code) reads the same batches;
 - per batch it prints both top-1 tokens and the max |Δlogit|;
 - `--write` saves the batches as `run_package.py --feed` arguments, with the Java logits, so that a
-  Python run can be compared with `--python-logits`.
+  Python run can be compared with `--python-logits`;
+- `--media N` puts N seeded random rows after the prompt, as one bidirectional embeddings block on
+  both sides, so the package's `embed_N` entries are checked too. LFM2 and Gemma 4 refuse embedding
+  rows when no mmproj is loaded: add `--mmproj mmproj.gguf` to load the Java model with its tower
+  (not run: the rows are given). Without it, Gemma 4 gets a stand-in tower that is never called;
+- `--prompt-ids I,J,...` gives token ids instead of `--prompt` text;
+- `--speculate D`, for a package exported with `--draft`: after the batches, `steps` tokens of
+  greedy speculative decoding through the package's `draft_D` / `score_T` entries, and through the
+  Java model's own loop when it has a draft head (both via `SpeculativeDecoding`). It fails when the
+  package emits a token that is not its own greedy token (the audit tap), or accepts no draft while
+  the Java model accepts some (a wrong draft head). Agreement with the Java plain greedy tokens and
+  with the Java speculative tokens is printed, but does not decide the exit status: verify rows are
+  one batch, so a near tie can flip.
 
 `tools/export.sh check NAME.vision model.gguf --mmproj mmproj.gguf [--image FILE|WxH]...
 [--tolerance T]` checks a vision package instead:
@@ -83,12 +102,27 @@ model:
   encoded by the port's Java tower and by the package's `vision_N` entries (mmproj tensors, host
   preprocessing of `HloQwen35Vision` / `HloGemma4Vision`);
 - it prints the max |Δ| of each image against its largest |value|, and whether the package key
-  matches this mmproj exported by the current code (then the weight type is known);
+  matches this mmproj exported by the current code (then the weight type is known). The key
+  hashes the module's classes, so it differs after any rebuild: the weight type then comes from
+  the package's `export.json` (`visionWeights`);
 - the default tolerance is 2e-3 relative for f32 weights, 2e-2 otherwise. An image the Java tower
   refuses is skipped; one larger than the largest entry fails.
 
 `TinyExportsTest` (opt-in, `-Dstablehlo.exportDir=DIR`) writes every exporter's program for its
 parity test's tiny configurations (`DIR/tiny-<arch>-<variant>/`, plus `tiny-sha256.txt`).
+Its always-on test compares the same hashes with the committed
+`src/test/resources/com/qxotic/jinfer/stablehlo/serve/tiny-sha256.txt`, so a change to an exporter
+or to the block library shows, package by package. After an intended change, run
+`mvn test -Dtest=TinyExportsTest -Dstablehlo.tiny.update=true` and review the file's diff.
+
+`tools/export.sh synthetic PACKAGE [--out FILE.gguf] [--seed 1]` (`serve.SyntheticGguf`) writes a
+GGUF of random f32 weights for a package's slots, from its manifest alone (default
+`PACKAGE.synthetic.gguf`). It has no model metadata and no tokenizer: the Java ports cannot load it,
+but the package runs end to end on it, in the JVM (`HloPackages.open`) or in `tools/run_package.py`.
+Only float slots can be filled (not `--weights raw`). The opt-in `TinyExportsTest` writes one per
+tiny package (`DIR/tiny-<arch>-<variant>.synthetic.gguf`), and the opt-in
+`HloPackagePythonTest.everyTinyPackageMatchesTheInterpreter` runs every tiny package on jaxlib and
+IREE against the interpreter.
 
 ## Running a package without jinfer
 

@@ -20,13 +20,17 @@ import com.qxotic.jinfer.stablehlo.runtime.GgufWeights;
 import com.qxotic.jinfer.stablehlo.runtime.HloRunner;
 import com.qxotic.jinfer.stablehlo.runtime.InterpreterHloRunner;
 import com.qxotic.jinfer.stablehlo.runtime.XlaHloRunner;
+import com.qxotic.jinfer.stablehlo.serve.HloCheckTool;
 import com.qxotic.jinfer.stablehlo.serve.HloLanguageModel;
 import com.qxotic.jinfer.stablehlo.testing.LlmParity;
 import com.qxotic.jota.memory.MemoryView;
 import com.qxotic.jota.runtime.xla.XlaConfig;
 import com.qxotic.jota.runtime.xla.XlaPlugin;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -219,6 +223,94 @@ class Qwen35HloSpeculativeTest {
                 assertArrayEquals(java.util.Arrays.copyOf(plain, at), stopped.emitted().toArray());
                 assertFalse(stopped.stopToken().isEmpty());
             }
+        }
+    }
+
+    /**
+     * {@link HloCheckTool#checkSpeculation}, the {@code --speculate} mode of the check tool: passes
+     * on a program whose draft head agrees with the Java model's, and fails when the program's
+     * draft head is wrong (its head negated: every draft rejected) while the Java one accepts.
+     */
+    @Test
+    void checkToolSpeculation() {
+        Qwen35.Configuration c = Qwen35HloMtpTest.config(0, 0, 0, 0);
+        ExportedModel exported =
+                Qwen35HloExporter.export(
+                        c,
+                        new Qwen35HloExporter.Options(CONTEXT, 8, 1)
+                                .withMtp(Mtp.OWN, 3)
+                                .withScoreRows(4));
+        int[] greedy;
+        for (boolean wrongHead : new boolean[] {false, true}) {
+            try (Arena arena = Arena.ofShared();
+                    HloRunner runner = new InterpreterHloRunner(exported)) {
+                Map<String, MemoryView<MemorySegment>> java =
+                        LlmParity.checkpoint(exported.manifest().weights(), false, false, arena)
+                                .tensors();
+                Map<String, MemoryView<MemorySegment>> program =
+                        LlmParity.checkpoint(exported.manifest().weights(), false, false, arena)
+                                .tensors();
+                agreeing(c, java);
+                agreeing(c, program);
+                if (wrongHead) {
+                    String head = "blk." + c.numberOfLayers() + ".nextn.shared_head_head.weight";
+                    float[] w = Views.toFloatArray(program.get(head), head);
+                    for (int i = 0; i < w.length; i++) {
+                        w[i] = -w[i];
+                    }
+                    set(program.get(head), w);
+                }
+                runner.bindWeights(GgufWeights.of(program, GgufWeights.TIED_OUTPUT));
+                Qwen35 javaModel = new Qwen35(c, null, Qwen35.loadWeights(java, c));
+                HloLanguageModel<Qwen35.Configuration> hlo =
+                        new HloLanguageModel<>(
+                                c, exported, runner, new Qwen35HloCheckpoints(c, true));
+                greedy = greedy(hlo);
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                boolean ok =
+                        HloCheckTool.checkSpeculation(
+                                javaModel,
+                                hlo,
+                                PROMPT,
+                                greedy,
+                                3,
+                                CONTEXT,
+                                16,
+                                "interpreter",
+                                new PrintStream(bytes, true, StandardCharsets.UTF_8));
+                String out = bytes.toString(StandardCharsets.UTF_8);
+                assertEquals(!wrongHead, ok, out);
+                assertTrue(out.contains("tokens not its own greedy token: 0"), out);
+                assertTrue(out.contains("same tokens as java plain greedy: " + TOKENS + "/"), out);
+                if (wrongHead) {
+                    assertTrue(out.contains("accepted 0 (0%)"), out);
+                    assertTrue(out.contains("the package accepts no draft"), out);
+                }
+            }
+        }
+        // a program without draft entries
+        ExportedModel plain =
+                Qwen35HloExporter.export(c, new Qwen35HloExporter.Options(CONTEXT, 8, 1));
+        try (Arena arena = Arena.ofShared();
+                HloRunner runner = new InterpreterHloRunner(plain)) {
+            Map<String, MemoryView<MemorySegment>> t =
+                    LlmParity.checkpoint(plain.manifest().weights(), false, false, arena).tensors();
+            runner.bindWeights(GgufWeights.of(t, GgufWeights.TIED_OUTPUT));
+            HloLanguageModel<Qwen35.Configuration> hlo =
+                    new HloLanguageModel<>(c, plain, runner, new Qwen35HloCheckpoints(c, true));
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            assertFalse(
+                    HloCheckTool.checkSpeculation(
+                            null,
+                            hlo,
+                            PROMPT,
+                            new int[TOKENS],
+                            3,
+                            CONTEXT,
+                            16,
+                            "interpreter",
+                            new PrintStream(bytes, true, StandardCharsets.UTF_8)));
+            assertTrue(bytes.toString(StandardCharsets.UTF_8).contains("export with --draft D"));
         }
     }
 
