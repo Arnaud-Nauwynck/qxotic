@@ -465,10 +465,12 @@ def main(argv=None):
     pkg = Package(a.package, a.gguf, a.backend, min_rows=a.min_rows, **options)
     print(f"package {pkg.manifest['architecture']} on {a.backend}, context {pkg.capacity}, "
           f"{len(pkg.weights)} weights, {len(pkg.state)} state slots, "
-          f"read from {pkg.source}, loaded in {time.perf_counter() - t0:.1f} s")
+          f"read from {pkg.source}, loaded in {time.perf_counter() - t0:.1f} s "
+          f"(compile {pkg.compile_seconds:.2f} s)")
     out = open(a.logits, "wb") if a.logits else None
     argmaxes = []
     t0 = time.perf_counter()
+    c0 = pkg.compile_seconds  # xla compiles each entry on its first call: kept apart from the run
     for feed in a.feed:
         ids = [int(x) for x in feed.split(",") if x.strip()]
         logits = pkg.forward(ids)
@@ -491,8 +493,9 @@ def main(argv=None):
     if out:
         out.close()
     seconds = time.perf_counter() - t0
-    print(f"{pkg.position} tokens in {seconds:.2f} s "
-          f"(compile {pkg.compile_seconds:.2f} s)")
+    in_calls = pkg.compile_seconds - c0
+    print(f"{pkg.position} tokens in {seconds:.2f} s: run {seconds - in_calls:.2f} s, "
+          f"compile {pkg.compile_seconds:.2f} s ({in_calls:.2f} s of it during the calls)")
     return 0
 
 

@@ -124,15 +124,21 @@ public final class XlaHloRunner extends HloRunner {
     }
 
     private PjrtLoadedExecutable compile(PjrtApi api, byte[] code, byte[] options, Path cacheDir) {
+        long t0 = System.nanoTime();
         if (cacheDir == null) {
-            return client.compile(code, XlaPrograms.PJRT_FORMAT, options);
+            PjrtLoadedExecutable exe = client.compile(code, XlaPrograms.PJRT_FORMAT, options);
+            compiled((System.nanoTime() - t0) / 1e9, false);
+            return exe;
         }
         Path file = cacheDir.resolve(cacheKey(api, code, options) + ".xla");
         try {
             if (Files.isRegularFile(file)) {
-                return client.deserialize(Files.readAllBytes(file), options);
+                PjrtLoadedExecutable exe = client.deserialize(Files.readAllBytes(file), options);
+                compiled((System.nanoTime() - t0) / 1e9, true);
+                return exe;
             }
             PjrtLoadedExecutable exe = client.compile(code, XlaPrograms.PJRT_FORMAT, options);
+            compiled((System.nanoTime() - t0) / 1e9, false);
             Files.createDirectories(cacheDir);
             Path tmp = Files.createTempFile(cacheDir, "exe", ".tmp");
             Files.write(tmp, exe.serialize());

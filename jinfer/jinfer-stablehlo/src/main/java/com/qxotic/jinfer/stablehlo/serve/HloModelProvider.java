@@ -257,7 +257,7 @@ public final class HloModelProvider implements ModelProvider {
             LOG.log(
                     System.Logger.Level.INFO,
                     "{0} on StableHLO/{1} ({2} weights, context {3}, entries {4}): {5} {6} s,"
-                            + " compile {7} s, weights {8} s",
+                            + " runner {7} s ({9}), weights {8} s",
                     path.getFileName(),
                     backend,
                     settings.weights(),
@@ -266,7 +266,8 @@ public final class HloModelProvider implements ModelProvider {
                     packaged.cached() ? "package read" : "export",
                     String.format("%.1f", (t1 - t0) / 1e9),
                     String.format("%.1f", (t2 - t1) / 1e9),
-                    String.format("%.1f", (t3 - t2) / 1e9));
+                    String.format("%.1f", (t3 - t2) / 1e9),
+                    runner.compileSummary());
             closeWith(arena, runner);
         } catch (RuntimeException | Error failure) {
             runner.close();

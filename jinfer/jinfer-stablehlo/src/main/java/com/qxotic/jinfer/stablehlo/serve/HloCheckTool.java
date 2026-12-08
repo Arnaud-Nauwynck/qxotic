@@ -326,9 +326,10 @@ public final class HloCheckTool {
                 long t3 = System.nanoTime();
                 out.printf(
                         Locale.ROOT,
-                        "%s: opened in %.1f s, %d batches in %.1f s%n",
+                        "%s: opened in %.1f s (%s), %d batches in %.1f s%n",
                         backend,
                         (t2 - t1) / 1e9,
+                        m.runner().compileSummary(),
                         batches.size(),
                         (t3 - t2) / 1e9);
                 if (speculate > 0) {
@@ -624,7 +625,12 @@ public final class HloCheckTool {
         long t0 = System.nanoTime();
         HloRunner runner = HloVision.open(pkg.model(), tensors, backend, arena);
         MediaProjector<Media.Image> hlo = HloVision.projector(java, runner, gguf, e.config());
-        out.printf(Locale.ROOT, "%s: opened in %.1f s%n", backend, (System.nanoTime() - t0) / 1e9);
+        out.printf(
+                Locale.ROOT,
+                "%s: opened in %.1f s (%s)%n",
+                backend,
+                (System.nanoTime() - t0) / 1e9,
+                runner.compileSummary());
         boolean ok = true;
         for (String spec : images) {
             Media.Image image = image(spec);

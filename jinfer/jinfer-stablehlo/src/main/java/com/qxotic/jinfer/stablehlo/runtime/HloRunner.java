@@ -97,6 +97,48 @@ public abstract class HloRunner implements AutoCloseable {
         this.manifest = model.manifest();
     }
 
+    private double compileSeconds;
+    private int compiledEntries, cachedEntries;
+
+    /**
+     * Records one compile of the backend (an entry, or the whole program): {@code seconds} spent,
+     * {@code cached} when it was read from the cache instead of compiled.
+     */
+    protected final void compiled(double seconds, boolean cached) {
+        compileSeconds += seconds;
+        if (cached) {
+            cachedEntries++;
+        } else {
+            compiledEntries++;
+        }
+    }
+
+    /**
+     * Seconds spent compiling the program (or reading compiled code from the cache) when this
+     * runner was created: the one-time cost, apart from the calls. 0 for a runner that does not
+     * compile (the interpreter).
+     */
+    public final double compileSeconds() {
+        return compileSeconds;
+    }
+
+    /** Whether every compiled unit was read from the cache (nothing compiled). */
+    public final boolean compileCached() {
+        return cachedEntries > 0 && compiledEntries == 0;
+    }
+
+    /**
+     * {@link #compileSeconds()} for reports: {@code "compile 12.3 s"}, or {@code "compile cached,
+     * read in 0.4 s"} when nothing was compiled.
+     */
+    public final String compileSummary() {
+        return String.format(
+                java.util.Locale.ROOT,
+                "%s %.1f s",
+                compileCached() ? "compile cached, read in" : "compile",
+                compileSeconds);
+    }
+
     /** Creates the first sequence (zero state) and makes it active. */
     protected final void start() {
         resetState();
