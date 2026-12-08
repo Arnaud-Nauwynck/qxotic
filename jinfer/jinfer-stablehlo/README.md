@@ -76,8 +76,19 @@ raw packages, set `JOTA_XLA_PLUGIN` to a locally built `pjrt_c_api_cpu_plugin.so
 must go through `WeightValues.linear` for that order (`TinyExportsTest` checks every program).
 MoE decode steps gather the selected experts in their stored (quantized) form and decode only those
 (`WeightValues.experts`, `Moe.Experts`). An entry of `T` rows uses this gather form while
-`T·K ≤ 2E` (`Moe.Impl.AUTO`), else the dense form, which decodes the whole stack once and runs every
-expert on every row.
+`T·K ≤ E/2` (`Moe.Impl.AUTO`), else the dense form, which decodes the whole stack once and runs every
+expert on every row; its dots take the weights as left operand (with the weights on the right, XLA CPU
+transposes every decoded stack, 5–6× slower).
+Buckets for MoE models (the default stays `--prefill 32`, the provider's): add a big bucket where
+`prefill_32` is dense (`2·32·K > E`: gpt-oss, Mellum, LFM2-8B-A1B), e.g. `--prefill 32,256`: 256
+prompt tokens in 36 s instead of 90 s on gpt-oss, short prompts unchanged since the runner takes the
+smallest entry that holds them; add a small one where `prefill_8` is still the gather (`2·8·K ≤ E`:
+Qwen3.5 MoE, Maple, Nemotron), e.g. `--prefill 8,32`: a short prompt 15 s faster on Qwen3.5-35B.
+Each bucket is one more entry to compile.
+
+Timings separate the one-time compile: `check` prints `opened in X s (compile C s)` (or `compile
+cached, read in C s`), `run_package.py` prints the run and the compile apart, and the provider logs
+the runner's compile with the open time (`HloRunner.compileSeconds`).
 
 `tools/export.sh check PACKAGE model.gguf [--backend xla|iree|interpreter|none] [--steps 16]
 [--media N [--mmproj mmproj.gguf]] [--write DIR] [--python-logits FILE] [--speculate D]` (`serve.HloCheckTool`) checks a package against the Java

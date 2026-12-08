@@ -67,7 +67,10 @@ public final class IreeHloRunner extends HloRunner {
     public IreeHloRunner(ExportedModel model, IreeConfig config, Path cacheDir) {
         super(model);
         IreeCompiler compiler = IreeCompiler.fromConfig(config);
-        this.vmfb = compile(model, compiler, cacheDir);
+        long t0 = System.nanoTime();
+        boolean[] cached = {false};
+        this.vmfb = compile(model, compiler, cacheDir, cached);
+        compiled((System.nanoTime() - t0) / 1e9, cached[0]);
         IreeRuntimeLibrary lib =
                 IreeRuntimeLibrary.open(
                         config.runtimeLibrary()
@@ -98,7 +101,9 @@ public final class IreeHloRunner extends HloRunner {
         return java.util.Collections.unmodifiableMap(description);
     }
 
-    private static byte[] compile(ExportedModel model, IreeCompiler compiler, Path cacheDir) {
+    /** The module; {@code cached[0]} set when it was read from {@code cacheDir}. */
+    private static byte[] compile(
+            ExportedModel model, IreeCompiler compiler, Path cacheDir, boolean[] cached) {
         byte[] source = MlirPrinter.print(model.program()).getBytes(StandardCharsets.UTF_8);
         if (cacheDir == null) {
             return compiler.compile(source).vmfb();
@@ -106,6 +111,7 @@ public final class IreeHloRunner extends HloRunner {
         Path file = cacheDir.resolve(cacheKey(compiler, source) + ".vmfb");
         try {
             if (Files.isRegularFile(file)) {
+                cached[0] = true;
                 return Files.readAllBytes(file);
             }
             byte[] vmfb = compiler.compile(source).vmfb();
