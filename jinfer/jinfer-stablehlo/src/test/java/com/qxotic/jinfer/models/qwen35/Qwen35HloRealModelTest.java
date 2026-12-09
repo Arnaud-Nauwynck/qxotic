@@ -65,7 +65,7 @@ class Qwen35HloRealModelTest {
         try (Arena arena = Arena.ofShared();
                 FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
             GGUF meta = ModelLoader.readGguf(channel, path.toString());
-            Qwen35 model = Qwen35.loadModel(channel, meta, arena);
+            Qwen35 model = Qwen35.loadModel(path, meta, arena, null);
             Map<String, MemoryView<MemorySegment>> tensors =
                     ModelLoader.loadTensors(channel, meta, arena);
             Qwen35.Configuration c = model.configuration();

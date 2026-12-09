@@ -57,22 +57,26 @@ public final class DistributedLlamaProvider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel fileChannel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         DistributedSettings settings = DistributedSettings.fromSystem();
         if (!settings.enabled()) {
             throw new IllegalStateException(
                     "the distributed backend is off: set -D" + DistributedSettings.MODE);
         }
+        if (gguf.getValueOrDefault(Object.class, "split.count", null) instanceof Number n
+                && n.longValue() > 1) {
+            // GgufWeights maps one file: a split's tensors live in its other parts
+            throw new IllegalArgumentException(
+                    "the distributed backend reads a single-file GGUF, not a split: " + path);
+        }
         LlamaCheckpoint checkpoint = LlamaCheckpoint.read(gguf);
         Tokenizer tok = tokenizer != null ? tokenizer : checkpoint.loadTokenizer();
-        DistributedLlama.Weights weights =
-                checkpoint.driverWeights(new GgufWeights(fileChannel, gguf, arena));
+        DistributedLlama.Weights weights;
+        // the driver's tensors are mapped here, eagerly; the mappings outlive the channel
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            weights = checkpoint.driverWeights(new GgufWeights(channel, gguf, arena));
+        }
         PlanOptions options = settings.planOptions(checkpoint.configuration().maxContextLength());
         // over TCP the ring is rebuilt after a failure (workers outlive their driver); the
         // in-process workers are threads of this JVM and end with it
@@ -86,7 +90,7 @@ public final class DistributedLlamaProvider implements ModelProvider {
                         Thread.ofPlatform().unstarted(session::close)); // workers stop with us
         DistributedLlama model =
                 new DistributedLlama(checkpoint.configurationFor(tok), tok, weights, session);
-        return LlamaProvider.chatModel(model, tok, gguf, fileChannel);
+        return LlamaProvider.chatModel(model, tok, gguf, path);
     }
 
     private static RingDriver startTcp(

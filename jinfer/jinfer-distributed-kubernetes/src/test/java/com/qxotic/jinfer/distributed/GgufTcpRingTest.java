@@ -65,7 +65,7 @@ class GgufTcpRingTest {
                 Arena arena = Arena.ofShared()) {
             GGUF gguf = ModelLoader.readGguf(channel, file.toString());
             LlamaCheckpoint checkpoint = LlamaCheckpoint.read(gguf);
-            Llama reference = Llama.loadModel(channel, gguf, arena, synthetic.tokenizer());
+            Llama reference = Llama.loadModel(file, gguf, arena, synthetic.tokenizer());
 
             List<CompletableFuture<Void>> workers = new ArrayList<>();
             for (int rank = 1; rank < 3; rank++) {
@@ -169,7 +169,7 @@ class GgufTcpRingTest {
                 Arena arena = Arena.ofShared()) {
             GGUF gguf = ModelLoader.readGguf(channel, file.toString());
             LlamaCheckpoint checkpoint = LlamaCheckpoint.read(gguf);
-            Llama reference = Llama.loadModel(channel, gguf, arena, synthetic.tokenizer());
+            Llama reference = Llama.loadModel(file, gguf, arena, synthetic.tokenizer());
             for (int rank = 1; rank < 3; rank++) {
                 LocalIdentity id = new LocalIdentity(rank, peers);
                 Thread.ofPlatform()

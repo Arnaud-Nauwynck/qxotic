@@ -691,7 +691,7 @@ public final class HloCheckTool {
             GGUF g = ModelLoader.readGguf(channel, model.getFileName().toString());
             LoadedModel<?> l =
                     HloModelProvider.port(g.getString("general.architecture"))
-                            .loadLanguage(channel, g, model, arena, Map.of("media", mmproj), null);
+                            .loadLanguage(g, model, arena, Map.of("media", mmproj), null);
             if (!(l.model() instanceof Multimodal media)) {
                 throw new IllegalArgumentException(model.getFileName() + ": not multimodal");
             }
@@ -779,13 +779,12 @@ public final class HloCheckTool {
             GGUF g = ModelLoader.readGguf(channel, gguf.getFileName().toString());
             String arch = g.getString("general.architecture");
             if (arch.equals("qwen3") && mmproj == null) {
-                Qwen3 m = Qwen3.loadModel(channel, g, arena, tokenizer);
+                Qwen3 m = Qwen3.loadModel(gguf, g, arena, tokenizer);
                 return new Loaded(m, m.tokenizer(), dim(g, arch));
             }
             LoadedModel<?> l =
                     HloModelProvider.port(arch)
                             .loadLanguage(
-                                    channel,
                                     g,
                                     gguf,
                                     arena,
