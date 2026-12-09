@@ -22,7 +22,6 @@ import com.qxotic.toknroll.Tokenizer;
 import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -135,31 +134,24 @@ public final class HloModelProvider implements ModelProvider {
 
     @Override
     public com.qxotic.jinfer.chat.LoadedEmbedder<?> loadEmbedder(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
-            throws IOException {
+            GGUF gguf, Path path, Arena arena, Tokenizer tokenizer) throws IOException {
         return port(gguf.getString("general.architecture"))
-                .loadEmbedder(channel, gguf, path, arena, tokenizer);
+                .loadEmbedder(gguf, path, arena, tokenizer);
     }
 
     @Override
     public com.qxotic.jinfer.chat.LoadedReranker<?> loadReranker(
-            FileChannel channel, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
-            throws IOException {
+            GGUF gguf, Path path, Arena arena, Tokenizer tokenizer) throws IOException {
         return port(gguf.getString("general.architecture"))
-                .loadReranker(channel, gguf, path, arena, tokenizer);
+                .loadReranker(gguf, path, arena, tokenizer);
     }
 
     @Override
     public com.qxotic.jinfer.chat.DecisionModel loadDecisionModel(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         return port(gguf.getString("general.architecture"))
-                .loadDecisionModel(channel, gguf, path, arena, companions, tokenizer);
+                .loadDecisionModel(gguf, path, arena, companions, tokenizer);
     }
 
     @Override
@@ -218,12 +210,7 @@ public final class HloModelProvider implements ModelProvider {
 
     @Override
     public LoadedModel<?> loadLanguage(
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Map<String, Path> companions,
-            Tokenizer tokenizer)
+            GGUF gguf, Path path, Arena arena, Map<String, Path> companions, Tokenizer tokenizer)
             throws IOException {
         String backend = backend();
         if (backend == null) {
@@ -231,9 +218,8 @@ public final class HloModelProvider implements ModelProvider {
         }
         String arch = gguf.getString("general.architecture");
         ModelProvider port = port(arch);
-        LoadedModel<?> base = port.loadLanguage(channel, gguf, path, arena, companions, tokenizer);
-        Map<String, MemoryView<MemorySegment>> tensors =
-                ModelLoader.loadTensors(channel, gguf, arena);
+        LoadedModel<?> base = port.loadLanguage(gguf, path, arena, companions, tokenizer);
+        Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
         HloExports.Settings settings = settings();
         long t0 = System.nanoTime();
         HloPackages.Packaged packaged =

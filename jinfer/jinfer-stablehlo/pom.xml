@@ -11,7 +11,7 @@
   <parent>
     <groupId>com.qxotic</groupId>
     <artifactId>jinfer-parent</artifactId>
-    <version>0.4.0</version>
+    <version>0.4.1</version>
     <relativePath>../pom.xml</relativePath>
   </parent>
 
@@ -22,7 +22,7 @@
     against the Java models, and runs them on StableHLO backends (interpreter, XLA, IREE).</description>
 
   <properties>
-    <jota.stablehlo.version>0.4.0</jota.stablehlo.version>
+    <jota.stablehlo.version>0.4.1</jota.stablehlo.version>
   </properties>
 
   <dependencies>

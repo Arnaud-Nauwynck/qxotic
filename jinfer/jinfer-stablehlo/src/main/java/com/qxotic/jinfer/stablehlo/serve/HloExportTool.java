@@ -291,7 +291,7 @@ public final class HloExportTool {
                                     + new java.util.TreeSet<>(HloExports.ARCHITECTURES)
                                     + ")");
                 }
-                model = load(arch, channel, gguf, args.model(), arena, tokenizer);
+                model = load(arch, gguf, args.model(), arena, tokenizer);
                 tensors = ModelLoader.loadTensors(channel, gguf, arena);
             }
             long t1 = System.nanoTime();
@@ -395,18 +395,13 @@ public final class HloExportTool {
 
     /** The Java model the port loads ({@code qwen3}: its retrieval loader, no chat path). */
     private static LanguageModel<?, ?, ?> load(
-            String arch,
-            FileChannel channel,
-            GGUF gguf,
-            Path path,
-            Arena arena,
-            Tokenizer tokenizer)
+            String arch, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
             throws IOException {
         if (arch.equals("qwen3")) {
-            return Qwen3.loadModel(channel, gguf, arena, tokenizer);
+            return Qwen3.loadModel(path, gguf, arena, tokenizer);
         }
         return HloModelProvider.port(arch)
-                .loadLanguage(channel, gguf, path, arena, Map.of(), tokenizer)
+                .loadLanguage(gguf, path, arena, Map.of(), tokenizer)
                 .model();
     }
 

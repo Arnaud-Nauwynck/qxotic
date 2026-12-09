@@ -44,12 +44,12 @@ public final class Moe {
          * expert decoded once). One prefill call on jaxlib (raw weights, 12-08, after the dense
          * dots took the weights first), the forms cross at {@code T·K ≈ 0.57E} (gpt-oss-20b, 32
          * experts top 4), {@code 0.75E} (Mellum, 64 top 8), {@code 0.76E} (Nemotron-3-Nano, 128 top
-         * 6) and {@code 0.68E} (Qwen3.5-35B-A3B, 256 top 8): e.g. Qwen3.5 at {@code T·K = E/4} 8.1 s
-         * gather against 20.3 s dense, at {@code T·K = E} 28.7 s against 19.4 s. XLA through the
+         * 6) and {@code 0.68E} (Qwen3.5-35B-A3B, 256 top 8): e.g. Qwen3.5 at {@code T·K = E/4} 8.1
+         * s gather against 20.3 s dense, at {@code T·K = E} 28.7 s against 19.4 s. XLA through the
          * bazel-built PJRT plugin (the Java backend's) gives the same times within ~5%; IREE
          * (llvm-cpu) is slower in both forms and crosses a little later, at {@code T·K ≈
-         * 0.73–0.92E}, so the rule picks the faster form on all three in the 48 cases measured
-         * (4 models, {@code T} = 8, 32, 64, 128).
+         * 0.73–0.92E}, so the rule picks the faster form on all three in the 48 cases measured (4
+         * models, {@code T} = 8, 32, 64, 128).
          */
         AUTO
     }
@@ -523,7 +523,12 @@ public final class Moe {
                         ? null
                         : b.transpose(
                                 b.dotGeneral(
-                                        f32(b, gate), x, none, none, new long[] {2}, new long[] {1}),
+                                        f32(b, gate),
+                                        x,
+                                        none,
+                                        none,
+                                        new long[] {2},
+                                        new long[] {1}),
                                 2,
                                 0,
                                 1);

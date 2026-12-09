@@ -74,7 +74,7 @@ class MultiProcessTest {
             try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
                 GGUF gguf = ModelLoader.readGguf(channel, file.toString());
                 LlamaCheckpoint checkpoint = LlamaCheckpoint.read(gguf);
-                Llama reference = Llama.loadModel(channel, gguf, arena, synthetic.tokenizer());
+                Llama reference = Llama.loadModel(file, gguf, arena, synthetic.tokenizer());
                 RingDriver driver =
                         LlamaRing.startDriver(
                                 LlamaRing.tcp(new LocalIdentity(0, peers), settings),
