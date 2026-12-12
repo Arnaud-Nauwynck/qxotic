@@ -139,3 +139,10 @@ bench-results/
 .ci-empty-hf-home/
 .ci-no-models/
 .ci-toknroll-cache/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
