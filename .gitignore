@@ -29,6 +29,9 @@ target/
 
 # === Mill Build System ===
 build/
+# ...but not Java packages named "build" (e.g. com.qxotic.jinfer.stablehlo.build)
+!**/src/main/java/**/build/
+!**/src/test/java/**/build/
 
 # === IDE/Editor ===
 
