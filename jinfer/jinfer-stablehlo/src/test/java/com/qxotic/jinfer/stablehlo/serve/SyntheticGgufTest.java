@@ -39,7 +39,7 @@ class SyntheticGgufTest {
     void everyTinyPackageRunsFromItsSyntheticGguf() throws Exception {
         TinyExportsTest.write(dir, false);
         List<Path> packages = TinyExportsTest.packages(dir);
-        assertEquals(20, packages.size(), packages.toString());
+        assertEquals(22, packages.size(), packages.toString());
         for (Path pkg : packages) {
             ProgramPackage p = ProgramPackage.read(pkg);
             Path gguf = dir.resolve(pkg.getFileName() + ".synthetic.gguf");

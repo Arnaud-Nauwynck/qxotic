@@ -14,6 +14,7 @@ import com.qxotic.jinfer.models.mellum.Mellum;
 import com.qxotic.jinfer.models.nemotronh.NemotronH;
 import com.qxotic.jinfer.models.qwen3.Qwen3;
 import com.qxotic.jinfer.models.qwen35.Qwen35;
+import com.qxotic.jinfer.models.qwen4exp.Qwen4Exp;
 import com.qxotic.jinfer.stablehlo.models.bailingmoe3.BailingMoe3HloExporter;
 import com.qxotic.jinfer.stablehlo.models.gemma4.Gemma4HloExporter;
 import com.qxotic.jinfer.stablehlo.models.gptoss.GptOssHloExporter;
@@ -28,6 +29,7 @@ import com.qxotic.jinfer.stablehlo.models.qwen3.Qwen3HloExporter;
 import com.qxotic.jinfer.stablehlo.models.qwen35.PrismRotation;
 import com.qxotic.jinfer.stablehlo.models.qwen35.Qwen35HloCheckpoints;
 import com.qxotic.jinfer.stablehlo.models.qwen35.Qwen35HloExporter;
+import com.qxotic.jinfer.stablehlo.models.qwen4exp.Qwen4ExpHloExporter;
 import com.qxotic.jinfer.stablehlo.nn.Quant;
 import com.qxotic.jinfer.stablehlo.program.ExportedModel;
 import com.qxotic.jinfer.stablehlo.program.KvCheckpoints;
@@ -71,7 +73,16 @@ public final class HloExports {
                     "nemotron_h",
                     "nemotron_h_moe",
                     "bailingmoe3",
-                    "gemma4");
+                    "gemma4",
+                    "qwen4exp");
+
+    /** The fallbacks a raw export reads formats through: the tied heads, sidecar's included. */
+    private static final Map<String, String> FORMAT_FALLBACKS =
+            Map.of(
+                    "output.weight",
+                    "token_embd.weight",
+                    Qwen4ExpHloExporter.MTP_OUTPUT,
+                    Qwen4ExpHloExporter.MTP_TOKEN_EMBD);
 
     /** The GGUF block formats {@link WeightMode#RAW} keeps as blocks. */
     public static final Set<Quant.Format> BLOCK_FORMATS =
@@ -102,9 +113,9 @@ public final class HloExports {
      * draftDepth > 0}: for a checkpoint with a draft head (Qwen3.5's MTP layer), a {@code
      * draft_<draftDepth>} entry and a {@code score_<draftDepth + 1>} entry, for speculative
      * decoding ({@link HloLanguageModel#speculate}); 0: none, the draft head is not exported.
-     * {@code mediaRows}: for a model that reads media rows in the program (Qwen3.5, Gemma 4, LFM2,
-     * LFM3), one padded {@code embed_N} entry per value, so {@link HloLanguageModel#ingest} takes
-     * {@code Batch.Input.Embeddings}; empty: none (other models ignore it).
+     * {@code mediaRows}: for a model that reads media rows in the program (Qwen3.5, Qwen4, Gemma 4,
+     * LFM2, LFM3), one padded {@code embed_N} entry per value, so {@link HloLanguageModel#ingest}
+     * takes {@code Batch.Input.Embeddings}; empty: none (other models ignore it).
      */
     public record Settings(
             int contextCapacity,
@@ -156,7 +167,7 @@ public final class HloExports {
         ElementType type = s.weights() == WeightMode.BF16 ? FloatType.BF16 : FloatType.F32;
         Map<String, Quant.Format> formats =
                 s.weights() == WeightMode.RAW
-                        ? GgufWeights.formats(tensors, GgufWeights.TIED_OUTPUT, BLOCK_FORMATS)
+                        ? GgufWeights.formats(tensors, FORMAT_FALLBACKS, BLOCK_FORMATS)
                         : Map.of();
         int ctx = s.contextCapacity();
         int[] rows = s.rowCounts();
@@ -270,6 +281,34 @@ public final class HloExports {
                 }
                 yield Gemma4HloExporter.export(m.configuration(), o);
             }
+            case Qwen4Exp m -> {
+                Qwen4ExpHloExporter.Options o =
+                        new Qwen4ExpHloExporter.Options(ctx, rows)
+                                .withWeightType(type)
+                                .withFormats(formats)
+                                .withTensors(tensors.keySet());
+                MemoryView<MemorySegment> ple = tensors.get("per_layer_token_embd.weight");
+                if (ple != null) {
+                    // a padded table keeps its stored rows (the head ranges index a prefix)
+                    o = o.withPleRows(ple.dataType().logicalShape(ple.shape()).flatAt(0));
+                }
+                int d = s.draftDepth();
+                // the draft block: the mtp-*.gguf sidecar attached, its tensors merged
+                // (withSidecar)
+                if (d > 0
+                        && m.speculationReady()
+                        && tensors.containsKey(Qwen4ExpHloExporter.MTP_TOKEN_EMBD)) {
+                    String index =
+                            "blk." + m.configuration().numberOfLayers() + ".indexer.k_proj.weight";
+                    o =
+                            o.withMtp(new Qwen4ExpHloExporter.Mtp(tensors.containsKey(index)), d)
+                                    .withScoreRows(d + 1);
+                }
+                if (s.mediaRows().length > 0) {
+                    o = o.withMedia(s.mediaRows());
+                }
+                yield Qwen4ExpHloExporter.export(m.configuration(), o);
+            }
             default ->
                     throw new UnsupportedOperationException(
                             "no StableHLO exporter for " + model.getClass().getName());
@@ -318,9 +357,67 @@ public final class HloExports {
                                     ? null
                                     : BailingMoe3HloExporter.checkpoints(m.configuration());
                     case Gemma4 m -> Gemma4HloExporter.checkpoints(m.configuration());
+                    case Qwen4Exp m ->
+                            Qwen4ExpHloExporter.checkpoints(
+                                    m.configuration(),
+                                    !hasState(exported, Qwen4ExpHloExporter.MTP_HIDDEN)
+                                            ? null
+                                            : new Qwen4ExpHloExporter.Mtp(
+                                                    hasState(
+                                                            exported,
+                                                            "blk."
+                                                                    + m.configuration()
+                                                                            .numberOfLayers()
+                                                                    + ".index_cache")),
+                                    hasState(exported, Qwen4ExpHloExporter.ROPE_DELTA));
                     default -> null;
                 };
         return Optional.ofNullable(c);
+    }
+
+    /**
+     * The weight fallbacks of {@code exported}'s package: the tied output head, and the tied head
+     * of a draft sidecar ({@code mtp:output.weight}) when the program takes one.
+     */
+    public static Map<String, String> weightFallbacks(ExportedModel exported) {
+        boolean sidecar =
+                exported.manifest().weights().stream()
+                        .anyMatch(w -> w.name().equals(Qwen4ExpHloExporter.MTP_OUTPUT));
+        if (!sidecar) {
+            return GgufWeights.TIED_OUTPUT;
+        }
+        Map<String, String> m = new java.util.HashMap<>(GgufWeights.TIED_OUTPUT);
+        m.putAll(Qwen4ExpHloExporter.WEIGHT_FALLBACKS);
+        return Map.copyOf(m);
+    }
+
+    /**
+     * {@code tensors} (the model's GGUF) with the tensors of its draft sidecar ({@code mtp-*.gguf},
+     * {@code sidecar}) under their slot names, for an architecture whose sidecar names collide with
+     * the model's (Qwen4: {@code token_embd} / {@code output} become {@code mtp:…}); {@code
+     * sidecar} null or empty: {@code tensors}.
+     */
+    public static Map<String, MemoryView<MemorySegment>> withSidecar(
+            String architecture,
+            Map<String, MemoryView<MemorySegment>> tensors,
+            Map<String, MemoryView<MemorySegment>> sidecar) {
+        if (sidecar == null || sidecar.isEmpty()) {
+            return tensors;
+        }
+        if (!architecture.equals("qwen4exp")) {
+            throw new UnsupportedOperationException(
+                    "'" + architecture + "' takes no draft sidecar on StableHLO");
+        }
+        Map<String, MemoryView<MemorySegment>> out = new java.util.HashMap<>(tensors);
+        Qwen4ExpHloExporter.sidecarTensors(sidecar)
+                .forEach(
+                        (name, v) -> {
+                            if (out.putIfAbsent(name, v) != null) {
+                                throw new IllegalArgumentException(
+                                        "the draft sidecar's " + name + " is also the model's");
+                            }
+                        });
+        return out;
     }
 
     private static boolean hasState(ExportedModel exported, String slot) {

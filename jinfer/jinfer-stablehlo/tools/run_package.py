@@ -10,7 +10,9 @@ Reads only the package (manifest.json + program.vhlo.bc, or program.mlir) and th
   * weight slots are GGUF tensors by name (else weightFallbacks[name]); an i8 slot receives the
     tensor's GGUF bytes unchanged (raw block formats, decoded in the program), a float slot the
     tensor converted from F32 / F16 / BF16 (other GGUF types need a package exported with raw
-    weights, jinfer.hlo.weights=raw);
+    weights, jinfer.hlo.weights=raw); a slot named "mtp:NAME" is tensor NAME of the draft sidecar
+    (--mtp MTP.gguf, Qwen4's draft block, whose token_embd / output collide with the model's),
+    "blk.*" slots the sidecar does not hold come from the model, and the others the other way;
   * state slots start at zero, each entry returns (logits, state'...);
   * a batch of tokens is split over the entry functions as HloRunner.forward does: per step the entry
     reading the most tokens (a padded prefill_T up to T, padding token 0), the smallest among those,
@@ -316,7 +318,8 @@ class IreeBackend:
 class Package:
     """A package directory and a GGUF on one backend; state carried between calls."""
 
-    def __init__(self, directory, gguf_path, backend="xla", min_rows=1, **backend_options):
+    def __init__(self, directory, gguf_path, backend="xla", min_rows=1, mtp_path=None,
+                 **backend_options):
         self.dir = Path(directory)
         self.manifest = json.loads((self.dir / "manifest.json").read_text())
         if self.manifest["format"] != 1:
@@ -340,19 +343,34 @@ class Package:
 
         gguf = Gguf(gguf_path)
         self.gguf = gguf
+        sidecar = Gguf(mtp_path) if mtp_path else None
         fallbacks = self.manifest.get("weightFallbacks", {})
         self.weights = []
+
+        def source(name):
+            """(the GGUF holding slot name's tensor, the tensor's name there) or None."""
+            if name.startswith("mtp:"):
+                if sidecar is None:
+                    raise ValueError(f"weight {name}: the package reads the draft sidecar (--mtp)")
+                return (sidecar, name[4:]) if name[4:] in sidecar.tensors else None
+            if name in gguf.tensors:
+                return gguf, name
+            if sidecar is not None and name.startswith("blk.") and name in sidecar.tensors:
+                return sidecar, name
+            return None
+
         for slot in self.manifest["weights"]:
             name = slot["name"]
-            tensor = name if name in gguf.tensors else fallbacks.get(name)
-            if tensor not in gguf.tensors:
+            found = source(name) or (source(fallbacks[name]) if name in fallbacks else None)
+            if found is None:
                 raise ValueError(f"no tensor for weight {name}")
+            file, tensor = found
             shape, dt = tensor_type(slot["type"])
             if dt == np.int8:
-                v = gguf.raw(tensor, int(np.prod(shape, dtype=np.int64))).view(np.int8)
+                v = file.raw(tensor, int(np.prod(shape, dtype=np.int64))).view(np.int8)
                 v = v.reshape(shape)
             else:
-                v = gguf.floats(tensor)
+                v = file.floats(tensor)
                 if v.size != int(np.prod(shape, dtype=np.int64)):
                     raise ValueError(f"{name}: {v.shape} for {slot['type']}")
                 v = v.reshape(shape).astype(dt)
@@ -444,6 +462,7 @@ def main(argv=None):
     p.add_argument("--feed", action="append", default=[],
                    help="comma-separated token ids read as one batch (repeatable)")
     p.add_argument("--generate", type=int, default=0, help="greedy tokens after the feeds")
+    p.add_argument("--mtp", help="the draft sidecar (mtp-*.gguf) a package exported with it reads")
     p.add_argument("--logits", help="file to write each batch's last-row logits to (f32)")
     p.add_argument("--text", action="store_true", help="also print decoded text")
     p.add_argument("--backend", choices=["xla", "iree"], default="xla",
@@ -462,7 +481,7 @@ def main(argv=None):
     if a.backend == "iree":
         options = dict(driver=a.iree_driver, target_cpu=a.iree_target_cpu,
                        extra_flags=a.iree_flag, cache=not a.no_iree_cache)
-    pkg = Package(a.package, a.gguf, a.backend, min_rows=a.min_rows, **options)
+    pkg = Package(a.package, a.gguf, a.backend, min_rows=a.min_rows, mtp_path=a.mtp, **options)
     print(f"package {pkg.manifest['architecture']} on {a.backend}, context {pkg.capacity}, "
           f"{len(pkg.weights)} weights, {len(pkg.state)} state slots, "
           f"read from {pkg.source}, loaded in {time.perf_counter() - t0:.1f} s "

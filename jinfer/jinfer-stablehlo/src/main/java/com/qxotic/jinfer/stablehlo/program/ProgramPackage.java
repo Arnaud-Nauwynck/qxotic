@@ -289,6 +289,10 @@ public record ProgramPackage(
                 o.put("checked", z.checked());
                 o.put("what", z.what());
             }
+            case Part.Positions q -> {
+                o.put("positions", q.coordinates());
+                o.put("what", q.what());
+            }
         }
         return o;
     }
@@ -308,6 +312,9 @@ public record ProgramPackage(
                     n.longValue(),
                     Boolean.TRUE.equals(o.get("checked")),
                     String.valueOf(o.get("what")));
+        }
+        if (o.get("positions") instanceof Number n) {
+            return new Part.Positions(n.intValue(), String.valueOf(o.get("what")));
         }
         throw new IOException("unknown checkpoint part " + o);
     }

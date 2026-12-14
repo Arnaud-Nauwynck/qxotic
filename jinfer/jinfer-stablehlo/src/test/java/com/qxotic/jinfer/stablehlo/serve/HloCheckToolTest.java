@@ -126,6 +126,54 @@ class HloCheckToolTest {
         assertTrue(again.out().contains("python vs java: top-1 4/4"), again.out());
     }
 
+    /**
+     * {@code --write-state}: both sides' checkpoints after the prompt, the Java codec's layout on
+     * both, so they have the same size and, here (f16 KV rows), nearly the same values.
+     */
+    @Test
+    void writeStateWritesBothCheckpoints() throws Exception {
+        Path pkg = export();
+        Path written = dir.resolve("state");
+        Run r =
+                run(
+                        pkg.toString(),
+                        file.toString(),
+                        "--backend",
+                        "interpreter",
+                        "--prompt-ids",
+                        "1,5,9,2,7",
+                        "--steps",
+                        "2",
+                        "--write",
+                        written.toString(),
+                        "--write-state");
+        assertEquals(0, r.status(), r.out() + r.err());
+        byte[] javaState = Files.readAllBytes(written.resolve("java-state.bin"));
+        byte[] hloState = Files.readAllBytes(written.resolve("interpreter-state.bin"));
+        Llama.Configuration c = SyntheticLlamaGguf.config(2);
+        // K and V rows of the 5 prompt positions, f16, per layer
+        assertEquals(
+                2L * 2 * 5 * c.numberOfLayers() * c.numberOfKeyValueHeads() * c.headSize(),
+                javaState.length);
+        assertEquals(javaState.length, hloState.length);
+        java.nio.ShortBuffer a =
+                java.nio.ByteBuffer.wrap(javaState)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .asShortBuffer();
+        java.nio.ShortBuffer b =
+                java.nio.ByteBuffer.wrap(hloState)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .asShortBuffer();
+        double worst = 0, largest = 0;
+        for (int i = 0; i < a.capacity(); i++) {
+            float x = Float.float16ToFloat(a.get(i)), y = Float.float16ToFloat(b.get(i));
+            worst = Math.max(worst, Math.abs(x - y));
+            largest = Math.max(largest, Math.abs(x));
+        }
+        assertTrue(largest > 0, "empty state");
+        assertTrue(worst <= 2e-3 * Math.max(1, largest), "max |Δ| " + worst + " of " + largest);
+    }
+
     /** {@code --speculate} on a package exported without {@code --draft}: refused, status 1. */
     @Test
     void speculateNeedsDraftEntries() throws Exception {
@@ -193,6 +241,9 @@ class HloCheckToolTest {
         assertEquals(2, media.status());
         assertTrue(media.err().contains("--media"), media.err());
         assertEquals(2, run("pkg", "m.gguf", "--media", "-1").status());
+        Run state = run("pkg", "m.gguf", "--write-state");
+        assertEquals(2, state.status());
+        assertTrue(state.err().contains("--write-state needs --write"), state.err());
         // --media takes --mmproj (the Java model's media companion), not the vision options
         assertEquals(
                 2,
