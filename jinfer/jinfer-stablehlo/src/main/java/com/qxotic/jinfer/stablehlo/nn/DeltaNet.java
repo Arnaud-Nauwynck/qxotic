@@ -203,14 +203,28 @@ public final class DeltaNet {
         return new Value[] {o, next};
     }
 
+    /** The output gate of {@link #postNorm}: Qwen3.5's SiLU, or Qwen4's sigmoid. */
+    public enum Gate {
+        /** {@code silu(z)} ({@code GatedDeltaNet.postNorm}, Qwen3.5). */
+        SILU,
+        /** {@code σ(z)} ({@code GatedDeltaNet.sigmoidMultiply}, Qwen4 {@code qwen4exp}). */
+        SIGMOID
+    }
+
     /**
      * Gated RMS norm per head: {@code o · rsqrt(mean(o²) + eps) · w · silu(z)}. {@code o [T, Hs,
      * hd]}, {@code z [T, Hs·hd]}, {@code w [hd]} → {@code [T, Hs·hd]}.
      */
     public static Value postNorm(HloBuilder b, Value o, Value z, Value w, float eps) {
+        return postNorm(b, o, z, w, eps, Gate.SILU);
+    }
+
+    /** {@link #postNorm} with the output gate {@code gate}. */
+    public static Value postNorm(HloBuilder b, Value o, Value z, Value w, float eps, Gate gate) {
         long[] d = HloBuilder.dims(o);
         Value normed = Norm.rms(b, o, w, eps);
-        Value gated = b.mul(normed, b.silu(b.reshape(z, d)));
+        Value zr = b.reshape(z, d);
+        Value gated = b.mul(normed, gate == Gate.SILU ? b.silu(zr) : b.logistic(zr));
         return b.reshape(gated, d[0], d[1] * d[2]);
     }
 }

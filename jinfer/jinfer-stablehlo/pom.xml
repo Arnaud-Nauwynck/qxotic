@@ -102,6 +102,10 @@
       <groupId>com.qxotic</groupId>
       <artifactId>jinfer-gemma4</artifactId>
     </dependency>
+    <dependency>
+      <groupId>com.qxotic</groupId>
+      <artifactId>jinfer-qwen4exp</artifactId>
+    </dependency>
     <!-- Binary backends: only their public pjrt / compiler / runtime classes are used. Natives are
          configured as for jota (jota.xla.plugin, jota.iree.compiler.lib); the runners' tests skip
          without them. -->
