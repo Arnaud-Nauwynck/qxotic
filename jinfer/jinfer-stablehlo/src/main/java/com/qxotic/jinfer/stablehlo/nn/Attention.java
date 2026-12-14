@@ -193,6 +193,33 @@ public final class Attention {
             Value count,
             Value sinks,
             Value block) {
+        return gqa(b, s, q, k, v, keyCache, valueCache, pos, count, sinks, block, null);
+    }
+
+    /**
+     * As {@link #gqa(HloBuilder, Spec, Value, Value, Value, Value, Value, Value, Value, Value,
+     * Value)} with a per-row selection of cache cells ({@code Qwen4Exp.selected}: QSA): {@code
+     * cellMask [T, Ctx]} {@code i1}, ANDed into the spec's mask, so row {@code i} attends only the
+     * allowed cells. Softmax over the masked cache equals softmax over the gathered cells, up to
+     * summation order. Every row must keep at least one cell (its own position, for a causal spec).
+     * Linear caches only; {@code null}: no selection.
+     */
+    public static Result gqa(
+            HloBuilder b,
+            Spec s,
+            Value q,
+            Value k,
+            Value v,
+            Value keyCache,
+            Value valueCache,
+            Value pos,
+            Value count,
+            Value sinks,
+            Value block,
+            Value cellMask) {
+        if (cellMask != null && s.ring()) {
+            throw new IllegalArgumentException("a cell mask on a ring cache");
+        }
         if (block != null && !s.causal()) {
             throw new IllegalArgumentException("a block flag on a bidirectional spec");
         }
@@ -264,6 +291,9 @@ public final class Attention {
             if (s.ring()) {
                 allowed = b.and(allowed, b.compare(Cmp.GE, col, b.splatLike(col, 0)));
             }
+        }
+        if (cellMask != null) {
+            allowed = b.and(allowed, b.broadcastInDim(cellMask, new long[] {1, 3}, sd));
         }
         Value masked = b.select(allowed, scores, b.splatLike(scores, Double.NEGATIVE_INFINITY));
 

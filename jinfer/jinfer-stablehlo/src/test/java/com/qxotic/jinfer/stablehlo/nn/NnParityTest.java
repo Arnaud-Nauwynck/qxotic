@@ -279,6 +279,61 @@ class NnParityTest {
      * KimiDeltaAttention.gates / normalizeQk / scan / postNorm}: 5 rows from a non-zero state, 3
      * heads of 8 (vector path) or of 6 (scalar path), safe and legacy gates.
      */
+    /**
+     * {@link DeltaNet#postNorm} with each gate: SiLU against {@code GatedDeltaNet.postNorm} (its
+     * SiLU is approximate, ~1e-5) (Qwen3.5), sigmoid against {@code Norms.rmsnormRows} + {@code
+     * GatedDeltaNet.sigmoidMultiply} (Qwen4); the two gates differ by far more than the tolerance.
+     */
+    @Test
+    void deltaPostNormMatchesKernelsForEachGate() {
+        int rows = 3, heads = 2, hd = 8, inner = heads * hd;
+        float eps = 1e-6f;
+        Random r = new Random(11);
+        float[] o = random(r, rows * inner, 1.5f);
+        float[] z = random(r, rows * inner, 2f);
+        float[] w = random(r, hd, 1f);
+        float[][] hlo = new float[2][];
+        for (DeltaNet.Gate gate : DeltaNet.Gate.values()) {
+            HloModule m = new HloModule();
+            HloFunction f = m.function("main");
+            Value ov = f.arg("o", f32t(rows, heads, hd));
+            Value zv = f.arg("z", f32t(rows, inner));
+            Value wv = f.arg("w", f32t(hd));
+            f.returns(DeltaNet.postNorm(f.body(), ov, zv, wv, eps, gate));
+            hlo[gate.ordinal()] =
+                    toFloats(
+                            Hlo.run(
+                                            checked(m),
+                                            "main",
+                                            f32(o, rows, heads, hd),
+                                            f32(z, rows, inner),
+                                            f32(w, hd))
+                                    .get(0));
+        }
+        try (Arena arena = Arena.ofShared()) {
+            MemoryAllocator<MemorySegment> mem = MemoryAllocators.ofArena(arena);
+            var silu = Views.allocateF32(mem, rows * inner);
+            com.qxotic.jinfer.kernels.GatedDeltaNet.postNorm(
+                    view(mem, o, rows * inner),
+                    view(mem, z, rows * inner),
+                    view(mem, w, hd),
+                    silu,
+                    rows,
+                    heads,
+                    hd,
+                    eps);
+            assertClose(Views.toFloatArray(silu, "silu"), hlo[0], 1e-4, 1e-4);
+            var sigmoid = Views.allocateF32(mem, rows * inner);
+            Norms.rmsnormRows(
+                    sigmoid, view(mem, o, rows * inner), view(mem, w, hd), rows * heads, hd, eps);
+            com.qxotic.jinfer.kernels.GatedDeltaNet.sigmoidMultiply(
+                    sigmoid, view(mem, z, rows * inner), rows, inner);
+            assertClose(Views.toFloatArray(sigmoid, "sigmoid"), hlo[1], 1e-4, 1e-4);
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    Hlo.maxAbsErr(hlo[0], hlo[1]) > 0.1, "the two gates must differ");
+        }
+    }
+
     @Test
     void kimiDeltaMatchesKernels() {
         for (int hd : new int[] {8, 6}) {
@@ -513,6 +568,113 @@ class NnParityTest {
                 assertClose(Hlo.f16ToFloats(vCache), toFloats(hv), 0, 0);
                 pos += rows;
             }
+        }
+    }
+
+    /**
+     * {@code Attention.gqa} with a cell mask (QSA selection) against {@code FlashAttention
+     * .flashDecode} over the gathered cells, as {@code Qwen4Exp.selected} attends: 3 rows at
+     * position 10 of a filled f16 cache, each with its own random subset of earlier cells plus
+     * itself.
+     */
+    @Test
+    void cellMaskedGqaMatchesFlashDecodeOverGatheredCells() {
+        int rows = 3, pos = 10, qDim = H * HD, kvDim = HKV * HD;
+        Random r = new Random(12);
+        float[] q = random(r, rows * qDim, 1f);
+        float[] k = random(r, rows * kvDim, 1f);
+        float[] v = random(r, rows * kvDim, 1f);
+        float[] kc = random(r, CTX * kvDim, 1f);
+        float[] vc = random(r, CTX * kvDim, 1f);
+        boolean[][] keep = new boolean[rows][CTX];
+        float[] mask = new float[rows * CTX];
+        for (int i = 0; i < rows; i++) {
+            for (int c = 0; c <= pos + i; c++) {
+                keep[i][c] = c == pos + i || r.nextBoolean();
+                mask[i * CTX + c] = keep[i][c] ? 1 : 0;
+            }
+        }
+        Attention.Spec spec = Attention.Spec.causal(H, HKV, HD);
+        HloModule m = new HloModule();
+        HloFunction f = m.function("main");
+        {
+            HloBuilder b = f.body();
+            Value qv = f.arg("q", f32t(rows, qDim));
+            Value kv = f.arg("k", f32t(rows, kvDim));
+            Value vv = f.arg("v", f32t(rows, kvDim));
+            Value kcv = f.arg("kc", TensorType.of(FloatType.F16, CTX, kvDim));
+            Value vcv = f.arg("vc", TensorType.of(FloatType.F16, CTX, kvDim));
+            Value pv = f.arg("pos", TensorType.of(IntegerType.I32));
+            Value mv = f.arg("mask", f32t(rows, CTX));
+            Value cells = b.compare(HloBuilder.Cmp.NE, mv, b.splatLike(mv, 0));
+            Attention.Result res =
+                    Attention.gqa(b, spec, qv, kv, vv, kcv, vcv, pv, null, null, null, cells);
+            f.returns(res.output());
+        }
+        float[] actual =
+                toFloats(
+                        Hlo.run(
+                                        checked(m),
+                                        "main",
+                                        f32(q, rows, qDim),
+                                        f32(k, rows, kvDim),
+                                        f32(v, rows, kvDim),
+                                        f16(kc, CTX, kvDim),
+                                        f16(vc, CTX, kvDim),
+                                        i32(pos),
+                                        f32(mask, rows, CTX))
+                                .get(0));
+        try (Arena arena = Arena.ofShared()) {
+            MemoryAllocator<MemorySegment> mem = MemoryAllocators.ofArena(arena);
+            // the cache as the batch leaves it: f16, the batch's rows at pos
+            float[][] cache = new float[2][];
+            float[][] batch = {k, v};
+            float[][] before = {kc, vc};
+            for (int t = 0; t < 2; t++) {
+                var full = Views.allocateF16(mem, (long) CTX * kvDim);
+                Convert.f32ToF16Rows(view(mem, before[t], CTX * kvDim), full, 0, CTX, kvDim);
+                Convert.f32ToF16Rows(
+                        view(mem, batch[t], rows * kvDim), full, (long) pos * kvDim, rows, kvDim);
+                cache[t] = Hlo.f16ToFloats(full);
+            }
+            var scratch = new FlashAttention.DecodeScratch(mem);
+            float[] expected = new float[rows * qDim];
+            for (int i = 0; i < rows; i++) {
+                int cells = 0;
+                float[][] picked = {new float[CTX * kvDim], new float[CTX * kvDim]};
+                for (int c = 0; c < CTX; c++) {
+                    if (keep[i][c]) {
+                        for (int t = 0; t < 2; t++) {
+                            System.arraycopy(cache[t], c * kvDim, picked[t], cells * kvDim, kvDim);
+                        }
+                        cells++;
+                    }
+                }
+                var pk = Views.allocateF16(mem, (long) CTX * kvDim);
+                var pv = Views.allocateF16(mem, (long) CTX * kvDim);
+                Convert.f32ToF16Rows(view(mem, picked[0], CTX * kvDim), pk, 0, CTX, kvDim);
+                Convert.f32ToF16Rows(view(mem, picked[1], CTX * kvDim), pv, 0, CTX, kvDim);
+                var out = Views.allocateF32(mem, qDim);
+                FlashAttention.flashDecode(
+                        view(mem, java.util.Arrays.copyOfRange(q, i * qDim, (i + 1) * qDim), qDim),
+                        out,
+                        pk,
+                        pv,
+                        null,
+                        null,
+                        H,
+                        cells - 1,
+                        0,
+                        HD,
+                        kvDim,
+                        H / HKV,
+                        spec.scale(),
+                        0,
+                        null,
+                        scratch);
+                System.arraycopy(Views.toFloatArray(out, "out"), 0, expected, i * qDim, qDim);
+            }
+            assertClose(expected, actual, 2e-5, 2e-4);
         }
     }
 
