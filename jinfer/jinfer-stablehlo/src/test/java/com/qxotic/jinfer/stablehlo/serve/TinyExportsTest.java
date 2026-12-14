@@ -18,6 +18,7 @@ import com.qxotic.jinfer.models.mellum.Mellum;
 import com.qxotic.jinfer.models.nemotronh.NemotronH;
 import com.qxotic.jinfer.models.qwen3.Qwen3;
 import com.qxotic.jinfer.models.qwen35.Qwen35;
+import com.qxotic.jinfer.models.qwen4exp.Qwen4Exp;
 import com.qxotic.jinfer.stablehlo.models.bailingmoe3.BailingMoe3HloExporter;
 import com.qxotic.jinfer.stablehlo.models.gemma4.Gemma4HloExporter;
 import com.qxotic.jinfer.stablehlo.models.gptoss.GptOssHloExporter;
@@ -30,6 +31,7 @@ import com.qxotic.jinfer.stablehlo.models.mellum.MellumHloExporter;
 import com.qxotic.jinfer.stablehlo.models.nemotronh.NemotronHHloExporter;
 import com.qxotic.jinfer.stablehlo.models.qwen3.Qwen3HloExporter;
 import com.qxotic.jinfer.stablehlo.models.qwen35.Qwen35HloExporter;
+import com.qxotic.jinfer.stablehlo.models.qwen4exp.Qwen4ExpHloExporter;
 import com.qxotic.jinfer.stablehlo.program.ExportedModel;
 import com.qxotic.jinfer.stablehlo.program.ProgramPackage;
 import com.qxotic.jota.stablehlo.verify.Verifier;
@@ -279,6 +281,22 @@ class TinyExportsTest {
                                 c);
                     });
         }
+        Class<?> qwen4 = test("qwen4exp.Qwen4ExpHloParityTest");
+        for (String v : new String[] {"MERGED", "SEPARATE"}) {
+            m.put(
+                    "qwen4exp-" + v.toLowerCase(java.util.Locale.ROOT),
+                    () -> {
+                        Qwen4Exp.Configuration c = call(qwen4, "config");
+                        Set<String> tensors =
+                                call(qwen4, "tensors", c, nested(qwen4, "Variant", v));
+                        return new Exported(
+                                Qwen4ExpHloExporter.export(
+                                        c,
+                                        new Qwen4ExpHloExporter.Options(CONTEXT, ROWS)
+                                                .withTensors(tensors)),
+                                c);
+                    });
+        }
         Class<?> lfm3 = test("lfm3.Lfm3HloParityTest");
         m.put(
                 "lfm3",
@@ -387,6 +405,16 @@ class TinyExportsTest {
         }
         throw new IllegalStateException(
                 "no " + c.getSimpleName() + "." + name + " for " + List.of(args));
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Object nested(Class<?> c, String enumName, String constant) {
+        try {
+            Class e = Class.forName(c.getName() + "$" + enumName);
+            return Enum.valueOf(e, constant);
+        } catch (ClassNotFoundException ex) {
+            throw new IllegalStateException(c.getSimpleName() + "." + enumName, ex);
+        }
     }
 
     private static Object field(Class<?> c, String name) {

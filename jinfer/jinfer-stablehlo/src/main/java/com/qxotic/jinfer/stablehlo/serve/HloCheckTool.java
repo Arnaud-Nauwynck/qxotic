@@ -54,7 +54,7 @@ import javax.imageio.ImageIO;
  * <pre>
  * HloCheckTool PACKAGE MODEL.gguf [--backend xla|iree|interpreter|none]
  *              [--prompt TEXT | --prompt-ids I,J,...] [--steps 16] [--min-agree 0.9] [--media N]
- *              [--write DIR] [--python-logits FILE] [--speculate D]
+ *              [--write DIR] [--python-logits FILE] [--speculate D] [--mtp MTP.gguf]
  * </pre>
  *
  * The Java model reads the encoded prompt as one batch, then {@code steps} of its own greedy tokens
@@ -65,8 +65,9 @@ import javax.imageio.ImageIO;
  *
  * <p>{@code --write DIR}: {@code feed.txt} (the batches as {@code --feed} arguments of {@code
  * tools/run_package.py}) and {@code java-logits.f32} (each batch's last-row logits, f32 little
- * endian, what {@code run_package.py --logits} writes). {@code --python-logits FILE}: compares such
- * a file with the Java model as well (agreement and max |Δ| reported the same way). {@code
+ * endian, what {@code run_package.py --logits} writes), and with a backend {@code
+ * BACKEND-logits.f32}, the package's in the same layout. {@code --python-logits FILE}: compares
+ * such a file with the Java model as well (agreement and max |Δ| reported the same way). {@code
  * --backend none}: only the Java side (to write the files). {@code --media N}: after the prompt, N
  * seeded random rows ({@link #mediaRows}) as one bidirectional {@code Batch.embeddings} block on
  * both sides, so the package's {@code embed_N} entries are compared too. A port that refuses
@@ -74,6 +75,10 @@ import javax.imageio.ImageIO;
  * Java side: {@code --media N --mmproj MMPROJ.gguf} loads the model with that mmproj as its {@code
  * media} companion (the tower itself is not run: the rows are given); without {@code --mmproj},
  * Gemma 4 gets a stand-in tower ({@link #withMediaStandIn}).
+ *
+ * <p>{@code --write-state}, with {@code --write DIR}: after the prompt, each side's checkpoint
+ * ({@code java-state.bin}, {@code BACKEND-state.bin}) in the Java codec's layout, for a per-layer
+ * comparison of the caches and recurrent states ({@code tools/compare_state.py}).
  *
  * <p>{@code --java-chunk N}: the Java model reads the prompt in chunks of {@code N} rows; default
  * the package's largest forward entry ({@link #prefillRows}), i.e. the chunks the package reads,
@@ -88,7 +93,9 @@ import javax.imageio.ImageIO;
  * when a token emitted by the package is not its own greedy token (the audit tap), or when the
  * package accepts no draft while the Java model accepts some (a wrong draft head). Its tokens are
  * also compared with the Java model's plain greedy tokens (reported only: verify rows are a batch,
- * so a near tie may flip).
+ * so a near tie may flip). {@code --mtp MTP.gguf}: the draft block of a model that ships it apart
+ * (Qwen4), loaded on both sides (the Java model's {@code speculation} companion, the package's
+ * {@code mtp:} slots); needed to open a package exported with {@code --mtp}.
  *
  * <p>Vision mode, {@code --mmproj MMPROJ.gguf} with {@code PACKAGE} a vision package ({@code
  * NAME.vision/}): the package's {@code vision_N} entries, run on {@code backend} with the mmproj's
@@ -109,7 +116,7 @@ public final class HloCheckTool {
             usage: HloCheckTool PACKAGE MODEL.gguf [--backend xla|iree|interpreter|none]
                      [--prompt TEXT | --prompt-ids 1,2,3] [--steps 16] [--min-agree 0.9]
                      [--media N [--mmproj MMPROJ.gguf]] [--write DIR] [--python-logits FILE]
-                     [--speculate D] [--java-chunk N]
+                     [--speculate D [--mtp MTP.gguf]] [--java-chunk N] [--write-state]
                    HloCheckTool PACKAGE.vision MODEL.gguf --mmproj MMPROJ.gguf
                      [--backend xla|iree|interpreter] [--image FILE|WxH]... [--tolerance T]\
             """;
@@ -152,6 +159,7 @@ public final class HloCheckTool {
             return argv.length == 0 ? 2 : 0;
         }
         Path pkgDir = null, gguf = null, write = null, pythonLogits = null, mmproj = null;
+        Path mtp = null;
         List<String> images = new ArrayList<>();
         double tolerance = Double.NaN;
         // speculate -1: no --speculate; javaChunk -1: the package's prefill size, 0: one batch
@@ -160,6 +168,7 @@ public final class HloCheckTool {
         int[] promptIds = null;
         int steps = 16;
         double minAgree = 0.9;
+        boolean writeState = false;
         try {
             for (int i = 0; i < argv.length; i++) {
                 String a = argv[i];
@@ -176,11 +185,13 @@ public final class HloCheckTool {
                     case "--write" -> write = Path.of(argv[++i]);
                     case "--python-logits" -> pythonLogits = Path.of(argv[++i]);
                     case "--mmproj" -> mmproj = Path.of(argv[++i]);
+                    case "--mtp" -> mtp = Path.of(argv[++i]);
                     case "--image" -> images.add(argv[++i]);
                     case "--tolerance" -> tolerance = Double.parseDouble(argv[++i]);
                     case "--media" -> media = Integer.parseInt(argv[++i]);
                     case "--speculate" -> speculate = Integer.parseInt(argv[++i]);
                     case "--java-chunk" -> javaChunk = Integer.parseInt(argv[++i]);
+                    case "--write-state" -> writeState = true;
                     default -> {
                         if (a.startsWith("-")) {
                             throw new IllegalArgumentException("unexpected argument " + a);
@@ -199,6 +210,9 @@ public final class HloCheckTool {
             }
             if (media < 0) {
                 throw new IllegalArgumentException("--media " + media);
+            }
+            if (writeState && write == null) {
+                throw new IllegalArgumentException("--write-state needs --write DIR");
             }
             if (media > 0 && (write != null || pythonLogits != null)) {
                 throw new IllegalArgumentException(
@@ -264,7 +278,7 @@ public final class HloCheckTool {
         List<float[]> hlo = new ArrayList<>();
         boolean speculative = true;
         try (Arena arena = Arena.ofShared()) {
-            Loaded loaded = load(gguf, arena, tokenizer, media > 0 ? mmproj : null);
+            Loaded loaded = load(gguf, arena, tokenizer, media > 0 ? mmproj : null, mtp);
             if (media > 0 && mmproj == null) {
                 loaded = withMediaStandIn(loaded);
             }
@@ -299,6 +313,9 @@ public final class HloCheckTool {
                     } else {
                         ingest(loaded.model(), s, b, i == 1 ? rows : null);
                     }
+                    if (i == 0 && writeState) {
+                        writeState(loaded.model(), s, write.resolve("java-state.bin"));
+                    }
                     float[] l = logits(loaded.model(), s);
                     java.add(l);
                     if (i + 1 < total) {
@@ -315,11 +332,14 @@ public final class HloCheckTool {
                     (t1 - t0) / 1e9);
             if (!backend.equals("none")) {
                 HloLanguageModel<HloPackages.PackagedConfiguration> m =
-                        HloPackages.open(pkgDir, gguf, backend, arena);
+                        HloPackages.open(pkgDir, gguf, mtp, backend, arena);
                 long t2 = System.nanoTime();
                 try (ContextState s = m.newState(ctx, batchCapacity)) {
                     for (int i = 0; i < batches.size(); i++) {
                         ingest(m, s, batches.get(i), i == 1 ? rows : null);
+                        if (i == 0 && writeState) {
+                            writeState(m, s, write.resolve(backend + "-state.bin"));
+                        }
                         hlo.add(logits(m, s));
                     }
                 }
@@ -367,6 +387,10 @@ public final class HloCheckTool {
                                 + "\n");
                 writeLogits(write.resolve("java-logits.f32"), java);
                 out.println("wrote " + write.resolve("feed.txt") + ", java-logits.f32");
+                if (!hlo.isEmpty()) { // the package's, for offline comparisons with a third side
+                    writeLogits(write.resolve(backend + "-logits.f32"), hlo);
+                    out.println("wrote " + write.resolve(backend + "-logits.f32"));
+                }
             }
         }
         boolean ok = speculative;
@@ -775,21 +799,32 @@ public final class HloCheckTool {
      */
     static Loaded load(Path gguf, Arena arena, Tokenizer tokenizer, Path mmproj)
             throws IOException {
+        return load(gguf, arena, tokenizer, mmproj, null);
+    }
+
+    /**
+     * {@link #load(Path, Arena, Tokenizer, Path)} with {@code mtp} (if not null) as the {@code
+     * speculation} companion (Qwen4's draft block).
+     */
+    static Loaded load(Path gguf, Arena arena, Tokenizer tokenizer, Path mmproj, Path mtp)
+            throws IOException {
+        Map<String, Path> companions = new java.util.HashMap<>();
+        if (mmproj != null) {
+            companions.put("media", mmproj);
+        }
+        if (mtp != null) {
+            companions.put("speculation", mtp);
+        }
         try (FileChannel channel = FileChannel.open(gguf, StandardOpenOption.READ)) {
             GGUF g = ModelLoader.readGguf(channel, gguf.getFileName().toString());
             String arch = g.getString("general.architecture");
-            if (arch.equals("qwen3") && mmproj == null) {
+            if (arch.equals("qwen3") && companions.isEmpty()) {
                 Qwen3 m = Qwen3.loadModel(gguf, g, arena, tokenizer);
                 return new Loaded(m, m.tokenizer(), dim(g, arch));
             }
             LoadedModel<?> l =
                     HloModelProvider.port(arch)
-                            .loadLanguage(
-                                    g,
-                                    gguf,
-                                    arena,
-                                    mmproj == null ? Map.of() : Map.of("media", mmproj),
-                                    tokenizer);
+                            .loadLanguage(g, gguf, arena, Map.copyOf(companions), tokenizer);
             return new Loaded(l.model(), l.tokenizer(), dim(g, arch));
         }
     }
@@ -877,11 +912,39 @@ public final class HloCheckTool {
         return g.getValueOrDefault(int.class, arch + ".embedding_length", 0);
     }
 
+    /**
+     * {@code --write-state}: the model's checkpoint of {@code [0, position)} ({@code
+     * ContextModel.checkpointCodec}), the same byte layout on both sides, so each layer's caches
+     * and recurrent state can be compared after the prompt ({@code tools/compare_state.py}).
+     */
     @SuppressWarnings("unchecked")
     private static float[] logits(LanguageModel<?, ?, ?> m, ContextState s) {
         return Views.toFloatArray(
                 (MemoryView<MemorySegment>) ((LanguageModel<?, ?, ContextState>) m).logits(s, 0),
                 "logits");
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void writeState(LanguageModel<?, ?, ?> m, ContextState s, Path file)
+            throws IOException {
+        com.qxotic.jinfer.CheckpointCodec codec =
+                m.checkpointCodec()
+                        .orElseThrow(() -> new IllegalStateException("no checkpoint codec"));
+        Files.createDirectories(file.getParent());
+        try (Arena a = Arena.ofConfined();
+                FileChannel ch =
+                        FileChannel.open(
+                                file,
+                                StandardOpenOption.CREATE,
+                                StandardOpenOption.WRITE,
+                                StandardOpenOption.TRUNCATE_EXISTING)) {
+            MemorySegment blob = a.allocate(codec.byteSize(s.position()), 8);
+            codec.capture(s, 0, s.position(), blob);
+            ByteBuffer b = blob.asByteBuffer();
+            while (b.hasRemaining()) {
+                ch.write(b);
+            }
+        }
     }
 
     static int argmax(float[] v) {

@@ -181,7 +181,7 @@ public final class HloPackages {
                 exported,
                 model.configuration().vocabularySize(),
                 model.configuration().maxContextLength(),
-                GgufWeights.TIED_OUTPUT,
+                HloExports.weightFallbacks(exported),
                 HloExports.checkpoints(model, exported));
     }
 
@@ -214,11 +214,35 @@ public final class HloPackages {
      */
     public static HloLanguageModel<PackagedConfiguration> open(
             Path dir, Path gguf, String backend, Arena arena) throws IOException {
+        return open(dir, gguf, null, backend, arena);
+    }
+
+    /**
+     * {@link #open(Path, Path, String, Arena)} with the draft sidecar {@code mtp} ({@code
+     * mtp-*.gguf}) whose tensors the package's draft block reads (null: none; a package that reads
+     * one is refused without it).
+     */
+    public static HloLanguageModel<PackagedConfiguration> open(
+            Path dir, Path gguf, Path mtp, String backend, Arena arena) throws IOException {
         ProgramPackage pkg = ProgramPackage.read(dir);
+        boolean readsSidecar =
+                pkg.model().manifest().weights().stream()
+                        .anyMatch(w -> w.name().startsWith("mtp:"));
+        if (readsSidecar && mtp == null) {
+            throw new IllegalArgumentException(
+                    dir
+                            + ": the package's draft block reads the model's mtp-*.gguf sidecar:"
+                            + " pass it");
+        }
         Map<String, MemoryView<MemorySegment>> tensors;
+        String arch;
         try (FileChannel channel = FileChannel.open(gguf, StandardOpenOption.READ)) {
             GGUF g = ModelLoader.readGguf(channel, gguf.getFileName().toString());
+            arch = g.getString("general.architecture");
             tensors = ModelLoader.loadTensors(channel, g, arena);
+        }
+        if (readsSidecar) {
+            tensors = HloExports.withSidecar(arch, tensors, sidecarTensors(mtp, arena));
         }
         HloRunner runner = HloModelProvider.open(backend, pkg.model(), dir);
         try {
@@ -229,6 +253,15 @@ public final class HloPackages {
         } catch (RuntimeException | Error e) {
             runner.close();
             throw e;
+        }
+    }
+
+    /** The tensors of the GGUF file {@code path}, mapped for {@code arena}'s lifetime. */
+    static Map<String, MemoryView<MemorySegment>> sidecarTensors(Path path, Arena arena)
+            throws IOException {
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            GGUF g = ModelLoader.readGguf(channel, path.getFileName().toString());
+            return ModelLoader.loadTensors(channel, g, arena);
         }
     }
 

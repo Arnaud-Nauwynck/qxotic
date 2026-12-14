@@ -117,14 +117,23 @@ public final class HloModelProvider implements ModelProvider {
     /**
      * {@code media} ({@code mmproj}) when media entries are exported ({@code jinfer.hlo.media}),
      * else none, so attaching a projector is refused at load instead of failing on the first image.
-     * A model whose program does not read media rows (every architecture but Qwen3.5, Gemma 4, LFM2
-     * and LFM3) is refused at load with a projector attached.
+     * A model whose program does not read media rows (every architecture but Qwen3.5, Qwen4, Gemma
+     * 4, LFM2 and LFM3) is refused at load with a projector attached.
      */
     @Override
     public Map<String, String> companionFiles() {
-        return backend() != null && settings().mediaRows().length > 0
-                ? Map.of("media", "mmproj")
-                : Map.of();
+        if (backend() == null) {
+            return Map.of();
+        }
+        HloExports.Settings s = settings();
+        Map<String, String> m = new java.util.HashMap<>();
+        if (s.mediaRows().length > 0) {
+            m.put("media", "mmproj");
+        }
+        if (s.draftDepth() > 0) { // Qwen4's draft block ships as mtp-*.gguf
+            m.put("speculation", "mtp");
+        }
+        return Map.copyOf(m);
     }
 
     @Override
@@ -220,18 +229,23 @@ public final class HloModelProvider implements ModelProvider {
         ModelProvider port = port(arch);
         LoadedModel<?> base = port.loadLanguage(gguf, path, arena, companions, tokenizer);
         Map<String, MemoryView<MemorySegment>> tensors = ModelLoader.loadTensors(path, gguf, arena);
+        Path mtp = companions.get("speculation");
+        if (mtp != null) {
+            tensors = HloExports.withSidecar(arch, tensors, HloPackages.sidecarTensors(mtp, arena));
+        }
         HloExports.Settings settings = settings();
         long t0 = System.nanoTime();
         HloPackages.Packaged packaged =
                 HloPackages.exportOrRead(base.model(), gguf, tensors, settings, packagesDir());
         ExportedModel exported = packaged.pkg().model();
-        if (!companions.isEmpty() && exported.manifest().entries(EntryPoint.Kind.EMBED).isEmpty()) {
+        if (companions.containsKey("media")
+                && exported.manifest().entries(EntryPoint.Kind.EMBED).isEmpty()) {
             throw new UnsupportedOperationException(
                     "'"
                             + arch
-                            + "' does not read media rows on StableHLO (only qwen35, gemma4,"
-                            + " lfm2 and lfm3 with"
-                            + " jinfer.hlo.media): load it without its media companion");
+                            + "' does not read media rows on StableHLO (only qwen35, qwen4exp,"
+                            + " gemma4, lfm2 and lfm3 with jinfer.hlo.media): load it without its"
+                            + " media companion");
         }
         long t1 = System.nanoTime();
         HloRunner runner = open(backend, exported, packaged.dir());
@@ -262,9 +276,10 @@ public final class HloModelProvider implements ModelProvider {
         Multimodal media = base.model() instanceof Multimodal m ? m : null;
         int[] vision = visionPatches();
         if (vision.length > 0 && media != null && companions.containsKey("media")) {
-            if (!arch.equals("qwen35") && !arch.equals("gemma4")) {
+            if (!arch.equals("qwen35") && !arch.equals("gemma4") && !arch.equals("qwen4exp")) {
                 throw new UnsupportedOperationException(
-                        "jinfer.hlo.vision: only qwen35's and gemma4's vision towers are exported,"
+                        "jinfer.hlo.vision: only qwen35's, qwen4exp's and gemma4's vision towers"
+                                + " are exported,"
                                 + " not '"
                                 + arch
                                 + "'s");

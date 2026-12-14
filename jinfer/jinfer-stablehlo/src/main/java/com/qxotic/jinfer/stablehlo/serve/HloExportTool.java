@@ -48,11 +48,16 @@ import java.util.stream.Stream;
  *
  * <pre>
  * HloExportTool MODEL.gguf --out DIR [--name NAME] [--context 4096] [--prefill 32,128]
- *               [--weights f32|bf16|raw] [--draft D] [--media 64,256] [--entries] [--force]
+ *               [--weights f32|bf16|raw] [--draft D [--mtp MTP.gguf]] [--media 64,256]
+ *               [--entries] [--force]
  *               [--mmproj MMPROJ.gguf --vision 256,1024 [--vision-weights f32|f16|bf16]]
  * </pre>
  *
- * Writes {@code DIR/NAME/}: a {@link ProgramPackage} ({@code manifest.json}, {@code
+ * {@code --mtp}: the draft block of a model that ships it apart (Qwen4's {@code mtp-*.gguf}),
+ * exported with {@code --draft}; its slots read that file ({@link HloPackages#open} with the same
+ * file).
+ *
+ * <p>Writes {@code DIR/NAME/}: a {@link ProgramPackage} ({@code manifest.json}, {@code
  * program.vhlo.bc}, {@code program.mlir}: what {@link HloPackages#open}, {@code
  * tools/run_package.py} and the package cache read), {@code export.json} (how it was made; read by
  * no loader) and, with {@code --entries}, {@code entries/<function>.mlir} / {@code .vhlo.bc}: each
@@ -90,7 +95,8 @@ public final class HloExportTool {
             boolean force,
             Path mmproj,
             int[] vision,
-            String visionWeights) {}
+            String visionWeights,
+            Path mtp) {}
 
     /** What was written. */
     public record Result(Path dir, ProgramPackage pkg, Path visionDir, List<String> warnings) {}
@@ -139,14 +145,14 @@ public final class HloExportTool {
     static final String USAGE =
             """
             usage: HloExportTool MODEL.gguf --out DIR [--name NAME] [--context 4096]
-                     [--prefill 32[,128...]] [--weights f32|bf16|raw] [--draft D]
+                     [--prefill 32[,128...]] [--weights f32|bf16|raw] [--draft D [--mtp MTP.gguf]]
                      [--media N[,N...]] [--entries] [--force]
                      [--mmproj MMPROJ.gguf --vision N[,N...] [--vision-weights f32|f16|bf16]]\
             """;
 
     /** Parses the command line. */
     public static Args parse(String... argv) {
-        Path model = null, out = null, mmproj = null;
+        Path model = null, out = null, mmproj = null, mtp = null;
         String name = null, weights = "f32", visionWeights = "f32";
         int context = 4096, draft = 0;
         int[] prefill = {32}, media = {}, vision = {};
@@ -162,6 +168,7 @@ public final class HloExportTool {
                 case "--draft" -> draft = integer(value(argv, ++i, a), a);
                 case "--media" -> media = integers(value(argv, ++i, a), a);
                 case "--mmproj" -> mmproj = Path.of(value(argv, ++i, a));
+                case "--mtp" -> mtp = Path.of(value(argv, ++i, a));
                 case "--vision" -> vision = integers(value(argv, ++i, a), a);
                 case "--vision-weights" -> visionWeights = value(argv, ++i, a);
                 case "--entries" -> entries = true;
@@ -179,6 +186,9 @@ public final class HloExportTool {
         }
         if (out == null) {
             throw new UsageException("no --out DIR");
+        }
+        if (mtp != null && draft == 0) {
+            throw new UsageException("--mtp needs --draft D (the draft block's depth)");
         }
         if (vision.length > 0 && mmproj == null) {
             throw new UsageException("--vision needs --mmproj");
@@ -226,7 +236,8 @@ public final class HloExportTool {
                 force,
                 mmproj,
                 Arrays.stream(vision).distinct().sorted().toArray(),
-                visionWeights);
+                visionWeights,
+                mtp);
     }
 
     /**
@@ -291,8 +302,13 @@ public final class HloExportTool {
                                     + new java.util.TreeSet<>(HloExports.ARCHITECTURES)
                                     + ")");
                 }
-                model = load(arch, gguf, args.model(), arena, tokenizer);
+                model = load(arch, gguf, args.model(), args.mtp(), arena, tokenizer);
                 tensors = ModelLoader.loadTensors(channel, gguf, arena);
+                if (args.mtp() != null) {
+                    tensors =
+                            HloExports.withSidecar(
+                                    arch, tensors, HloPackages.sidecarTensors(args.mtp(), arena));
+                }
             }
             long t1 = System.nanoTime();
             log.printf(
@@ -395,13 +411,18 @@ public final class HloExportTool {
 
     /** The Java model the port loads ({@code qwen3}: its retrieval loader, no chat path). */
     private static LanguageModel<?, ?, ?> load(
-            String arch, GGUF gguf, Path path, Arena arena, Tokenizer tokenizer)
+            String arch, GGUF gguf, Path path, Path mtp, Arena arena, Tokenizer tokenizer)
             throws IOException {
         if (arch.equals("qwen3")) {
             return Qwen3.loadModel(path, gguf, arena, tokenizer);
         }
         return HloModelProvider.port(arch)
-                .loadLanguage(gguf, path, arena, Map.of(), tokenizer)
+                .loadLanguage(
+                        gguf,
+                        path,
+                        arena,
+                        mtp == null ? Map.of() : Map.of("speculation", mtp),
+                        tokenizer)
                 .model();
     }
 
@@ -494,6 +515,10 @@ public final class HloExportTool {
         m.put("ggufBytes", Files.size(args.model()));
         m.put("ggufArchitecture", arch);
         m.put("ggufName", gguf.getStringOrDefault("general.name", ""));
+        if (args.mtp() != null) {
+            m.put("mtp", args.mtp().toAbsolutePath().toString());
+            m.put("mtpBytes", Files.size(args.mtp()));
+        }
         Map<String, Object> settings = new LinkedHashMap<>();
         settings.put("contextCapacity", s.contextCapacity());
         settings.put("rowCounts", Arrays.stream(s.rowCounts()).boxed().toList());

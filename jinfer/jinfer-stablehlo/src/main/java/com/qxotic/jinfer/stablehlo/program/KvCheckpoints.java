@@ -53,6 +53,14 @@ public final class KvCheckpoints implements StateCheckpoints {
          * when {@code checked} ({@code what} names them in the error).
          */
         record Zeros(long bytes, boolean checked, String what) implements Part {}
+
+        /**
+         * Per position {@code p}, {@code coordinates} i32 values all equal to {@code p}: the
+         * position of each cache cell where the program does not keep one (text only, its cells sit
+         * at their cache positions; Qwen4's {@code cellPosition}). Written on capture; on restore
+         * checked, refused unless each equals its position ({@code what} names them).
+         */
+        record Positions(int coordinates, String what) implements Part {}
     }
 
     private final List<Part> parts;
@@ -135,7 +143,9 @@ public final class KvCheckpoints implements StateCheckpoints {
         long residue = 0;
         Map<String, Slot> slots = slots(manifest);
         for (Part part : parts) {
-            if (part instanceof Part.Rows || part instanceof Part.ZeroRows) {
+            if (part instanceof Part.Rows
+                    || part instanceof Part.ZeroRows
+                    || part instanceof Part.Positions) {
                 perPosition += partBytes(slots, part, 1);
             } else {
                 residue += partBytes(slots, part, 0);
@@ -185,6 +195,9 @@ public final class KvCheckpoints implements StateCheckpoints {
                         }
                     }
                 }
+                if (part instanceof Part.Positions p) {
+                    checkPositions(blob, offset, from, to, p);
+                }
                 offset += partBytes(slots, part, to - from);
             }
         }
@@ -217,6 +230,11 @@ public final class KvCheckpoints implements StateCheckpoints {
                     case Part.Zeros z -> {
                         if (capture) {
                             blob.asSlice(offset, bytes).fill((byte) 0);
+                        }
+                    }
+                    case Part.Positions p -> {
+                        if (capture) {
+                            positions(blob, offset, from, to, p.coordinates());
                         }
                     }
                 }
@@ -270,7 +288,30 @@ public final class KvCheckpoints implements StateCheckpoints {
             case Part.ZeroRows z -> positions * z.rowBytes();
             case Part.Whole w -> slotBytes(slot(slots, w.slot()));
             case Part.Zeros z -> z.bytes();
+            case Part.Positions p -> (long) positions * p.coordinates() * Integer.BYTES;
         };
+    }
+
+    private static void positions(MemorySegment blob, long offset, int from, int to, int coords) {
+        for (int p = from; p < to; p++) {
+            for (int c = 0; c < coords; c++) {
+                blob.set(ValueLayout.JAVA_INT_UNALIGNED, offset, p);
+                offset += Integer.BYTES;
+            }
+        }
+    }
+
+    private static void checkPositions(
+            MemorySegment blob, long offset, int from, int to, Part.Positions part) {
+        for (int p = from; p < to; p++) {
+            for (int c = 0; c < part.coordinates(); c++) {
+                if (blob.get(ValueLayout.JAVA_INT_UNALIGNED, offset) != p) {
+                    throw new UnsupportedOperationException(
+                            "checkpoint has " + part.what() + ": not exported");
+                }
+                offset += Integer.BYTES;
+            }
+        }
     }
 
     private static int index(Map<String, Integer> index, String name) {

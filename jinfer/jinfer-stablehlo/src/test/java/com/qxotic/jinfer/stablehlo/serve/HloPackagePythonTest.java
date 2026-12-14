@@ -128,7 +128,13 @@ class HloPackagePythonTest {
             ProgramPackage p = ProgramPackage.read(pkg);
             Path gguf = tiny.resolve(pkg.getFileName() + ".synthetic.gguf");
             SyntheticGguf.write(p.model().manifest(), 7, gguf);
-            List<int[]> batches = SyntheticGgufTest.feed(p.vocabularySize());
+            List<int[]> batches = new ArrayList<>(SyntheticGgufTest.feed(p.vocabularySize()));
+            if (pkg.getFileName().toString().startsWith("tiny-qwen4exp")) {
+                // past Qwen4's dense prefix (19 positions): rows the QSA indexer selects for
+                batches.add(new int[] {4, 8, 15, 16, 23, 42, 7, 1});
+                batches.add(new int[] {6});
+                batches.add(new int[] {9});
+            }
             List<float[]> want = new ArrayList<>();
             try (Arena arena = Arena.ofShared()) {
                 var runner = HloPackages.open(pkg, gguf, "interpreter", arena).runner();
