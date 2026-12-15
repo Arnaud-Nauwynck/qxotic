@@ -584,6 +584,7 @@ slice").
 | `jinfer.vector.mamba2`, `jinfer.vector.mamba2Norm` | `VectorMamba2` | vector Mamba2 scan / norm |
 | `jinfer.convTile` (`auto`, `4x1`, `4x2`, `4x4`) | `Convolutions` | `conv1dRows` register tile (auto: 4x4 on AArch64, else 4x1) |
 | `jinfer.trace` | `Trace` | per-layer checksum prints |
+| `jinfer.exactSigmoid` (default false) | `Ops` | vector sigmoid / SiLU / SwiGLU as `1/(1+e^-x)` (Vector API EXP) instead of the rational tanh (~1e-5): for parity checks against exact references |
 | `jinfer.vector.jit`, `jinfer.vector.width` | `Segments` «external» | `FAST_VECTOR_JIT`, species width (exercised by the surefire matrix) |
 
 **SPI.** This module registers no `META-INF/services` entries. It is a *consumer* of the `com.qxotic.jam.JAM$Provider`
