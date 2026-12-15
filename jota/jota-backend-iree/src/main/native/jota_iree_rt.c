@@ -8,8 +8,9 @@
 #include "iree/async/util/proactor_pool.h"
 #include "iree/runtime/api.h"
 
-// Version of this shim's helper ABI, bumped on any change below.
-int jota_iree_rt_abi_version(void) { return 1; }
+// Version of this shim's helper ABI, bumped on any change below. 2: buffer_view_import and
+// call_push_buffer_view (1 plus symbols: a binding for 1 still works).
+int jota_iree_rt_abi_version(void) { return 2; }
 
 // iree_status_t is a pointer; formats it into a heap string the caller frees with
 // jota_iree_rt_free. Consumes (frees) the status. Returns NULL for OK.
@@ -124,6 +125,49 @@ iree_status_t jota_iree_rt_call_push_input(iree_runtime_call_t* call, const int6
   iree_status_t status = iree_runtime_call_inputs_push_back_buffer_view(call, view);
   iree_hal_buffer_view_release(view);
   return status;
+}
+
+// Wraps dense row-major host memory as a buffer view of `device`, without copying (local CPU
+// devices import host allocations as is). The memory must stay valid, unmodified and at least
+// 64-byte aligned until the view is released (iree_hal_buffer_view_release); the caller owns it.
+// Pushed to calls with jota_iree_rt_call_push_buffer_view, it replaces a copy per call.
+iree_status_t jota_iree_rt_buffer_view_import(iree_hal_device_t* device, const int64_t* shape,
+                                              iree_host_size_t rank, uint32_t element_type,
+                                              void* data, iree_host_size_t byte_length,
+                                              iree_hal_buffer_view_t** out_view) {
+  *out_view = NULL;
+  iree_hal_dim_t dims[16];
+  if (rank > IREE_ARRAYSIZE(dims)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "rank %zu > 16", (size_t)rank);
+  }
+  for (iree_host_size_t i = 0; i < rank; ++i) dims[i] = (iree_hal_dim_t)shape[i];
+  iree_hal_buffer_params_t params = {
+      .type = IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL,
+      .access = IREE_HAL_MEMORY_ACCESS_ALL,
+      .usage = IREE_HAL_BUFFER_USAGE_DEFAULT,
+  };
+  iree_hal_external_buffer_t external = {
+      .type = IREE_HAL_EXTERNAL_BUFFER_TYPE_HOST_ALLOCATION,
+      .flags = 0,
+      .size = (iree_device_size_t)byte_length,
+  };
+  external.handle.host_allocation.ptr = data;
+  iree_hal_buffer_t* buffer = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_allocator_import_buffer(iree_hal_device_allocator(device), params,
+                                                        &external,
+                                                        iree_hal_buffer_release_callback_null(),
+                                                        &buffer));
+  iree_status_t status = iree_hal_buffer_view_create(
+      buffer, rank, dims, (iree_hal_element_type_t)element_type,
+      IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_hal_device_host_allocator(device), out_view);
+  iree_hal_buffer_release(buffer);
+  return status;
+}
+
+// Pushes a buffer view the caller keeps (the call retains it for its duration).
+iree_status_t jota_iree_rt_call_push_buffer_view(iree_runtime_call_t* call,
+                                                 iree_hal_buffer_view_t* view) {
+  return iree_runtime_call_inputs_push_back_buffer_view(call, view);
 }
 
 iree_status_t jota_iree_rt_call_invoke(iree_runtime_call_t* call) {

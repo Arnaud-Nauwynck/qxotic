@@ -39,6 +39,22 @@ public final class IreeModule implements AutoCloseable {
         return device.call(s, function, inputs);
     }
 
+    /**
+     * {@link #call(String, List)} with {@code resident} tensors ({@link IreeDevice#importHost})
+     * passed first, without a copy, then {@code inputs}, copied as there.
+     */
+    public List<HostTensor> call(
+            String function, List<DeviceTensor> resident, List<HostTensor> inputs) {
+        MemorySegment s;
+        synchronized (this) {
+            s = session;
+        }
+        if (s == null) {
+            throw new IllegalStateException("IREE module is closed");
+        }
+        return device.call(s, function, resident, inputs);
+    }
+
     @Override
     public synchronized void close() {
         if (session != null) {

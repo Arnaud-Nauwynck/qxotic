@@ -71,6 +71,58 @@ class IreeRuntimeTest {
         }
     }
 
+    /** A resident (imported) tensor gives the same results as a copied one, call after call. */
+    @ParameterizedTest
+    @ValueSource(strings = {"local-sync", "local-task"})
+    void runsWithResidentInputs(String driver) {
+        IreeConfig config = config();
+        IreeRuntimeLibrary lib = IreeRuntimeLibrary.open(config.runtimeLibrary().get());
+        assumeTrue(lib.supportsImport(), "runtime library predates shim ABI 2");
+        byte[] vmfb =
+                new IreeCompiler(
+                                com.qxotic.jota.runtime.iree.compiler.IreeCompilerLibrary.open(
+                                        config.compilerLibrary().get()),
+                                config.compilerFlags(),
+                                Optional.empty())
+                        .compileText(ADD_MUL)
+                        .vmfb();
+        try (IreeDevice device = IreeDevice.create(lib, driver);
+                IreeModule module = device.load(vmfb);
+                Arena arena = Arena.ofConfined()) {
+            MemorySegment a = arena.allocate(6 * 4, 64);
+            a.copyFrom(MemorySegment.ofArray(new float[] {1, 2, 3, 4, 5, 6}));
+            HostTensor host = new HostTensor(IreeElementType.FLOAT_32, new long[] {2, 3}, a);
+            try (DeviceTensor resident = device.importHost(host)) {
+                for (float k = 1; k <= 3; k++) {
+                    MemorySegment b = arena.allocateFrom(ValueLayout.JAVA_FLOAT, k, k, k, k, k, k);
+                    List<HostTensor> out =
+                            module.call(
+                                    IreeModule.MAIN,
+                                    List.of(resident),
+                                    List.of(
+                                            new HostTensor(
+                                                    IreeElementType.FLOAT_32,
+                                                    new long[] {2, 3},
+                                                    b)));
+                    float[] expected = new float[6];
+                    for (int i = 0; i < 6; i++) {
+                        expected[i] = (i + 1 + k) * k;
+                    }
+                    assertArrayEquals(expected, out.get(0).data().toArray(ValueLayout.JAVA_FLOAT));
+                }
+            }
+            MemorySegment unaligned = arena.allocate(6 * 4 + 4, 64).asSlice(4, 6 * 4);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            device.importHost(
+                                    new HostTensor(
+                                            IreeElementType.FLOAT_32,
+                                            new long[] {2, 3},
+                                            unaligned)));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"local-sync"})
     void reportsRuntimeErrors(String driver) {

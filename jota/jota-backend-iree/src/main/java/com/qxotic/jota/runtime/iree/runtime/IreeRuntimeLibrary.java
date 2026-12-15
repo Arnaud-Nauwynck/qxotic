@@ -23,8 +23,11 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class IreeRuntimeLibrary {
 
-    /** {@code jota_iree_rt_abi_version()} this binding expects. */
-    public static final int SHIM_ABI_VERSION = 1;
+    /**
+     * The newest {@code jota_iree_rt_abi_version()} this binding knows. A library of ABI 1 still
+     * loads, without {@link #supportsImport()}.
+     */
+    public static final int SHIM_ABI_VERSION = 2;
 
     private static final Map<Path, IreeRuntimeLibrary> OPENED = new ConcurrentHashMap<>();
 
@@ -52,6 +55,14 @@ public final class IreeRuntimeLibrary {
     final MethodHandle bufferViewByteLength;
     final MethodHandle bufferViewRead;
     final MethodHandle bufferViewRelease;
+
+    /** ABI 2, null before: {@code jota_iree_rt_buffer_view_import}. */
+    final MethodHandle bufferViewImport;
+
+    /** ABI 2, null before: {@code jota_iree_rt_call_push_buffer_view}. */
+    final MethodHandle callPushBufferView;
+
+    private final int abi;
 
     private IreeRuntimeLibrary(Path path) {
         this.path = path;
@@ -142,12 +153,28 @@ public final class IreeRuntimeLibrary {
         } catch (Throwable t) {
             throw new IreeRuntimeException("Cannot query " + path, t);
         }
-        if (abi != SHIM_ABI_VERSION) {
+        this.abi = abi;
+        if (abi >= 2) {
+            bufferViewImport =
+                    bind.apply(
+                            "jota_iree_rt_buffer_view_import",
+                            FunctionDescriptor.of(
+                                    ADDRESS, ADDRESS, ADDRESS, JAVA_LONG, JAVA_INT, ADDRESS,
+                                    JAVA_LONG, ADDRESS));
+            callPushBufferView =
+                    bind.apply(
+                            "jota_iree_rt_call_push_buffer_view",
+                            FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
+        } else {
+            bufferViewImport = null;
+            callPushBufferView = null;
+        }
+        if (abi < 1 || abi > SHIM_ABI_VERSION) {
             throw new IreeRuntimeException(
                     path
                             + " has shim ABI "
                             + abi
-                            + ", this binding expects "
+                            + ", this binding expects 1 to "
                             + SHIM_ABI_VERSION
                             + ": rebuild src/main/native");
         }
@@ -173,6 +200,19 @@ public final class IreeRuntimeLibrary {
 
     public Path path() {
         return path;
+    }
+
+    /** The library's shim ABI version ({@code jota_iree_rt_abi_version()}). */
+    public int abiVersion() {
+        return abi;
+    }
+
+    /**
+     * Whether host memory can be bound to a device without a copy per call ({@link
+     * IreeDevice#importHost}): shim ABI 2 or later.
+     */
+    public boolean supportsImport() {
+        return abi >= 2;
     }
 
     /** Throws for a non-OK {@code iree_status_t} (a non-null pointer), consuming it. */

@@ -5,6 +5,8 @@ import com.qxotic.jinfer.stablehlo.nn.Linear;
 import com.qxotic.jinfer.stablehlo.nn.Moe;
 import com.qxotic.jinfer.stablehlo.nn.Quant;
 import com.qxotic.jota.stablehlo.ir.Value;
+import com.qxotic.jota.stablehlo.type.FloatType;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Function;
@@ -21,7 +23,8 @@ import java.util.function.Function;
  * decoded behind an {@code optimization_barrier} with the <i>frontier</i>: the last activation
  * given to {@link #linear} (that projection's own input, for {@code linear}). Its decode cannot
  * start before the frontier is computed, so only about one layer's weights are live in f32. The
- * barrier orders, it does not change any value.
+ * decode is also made data-dependent on the frontier ({@link #frontierGate}), because IREE drops
+ * the barrier's tie. Neither changes any value.
  */
 public final class WeightValues {
 
@@ -30,6 +33,7 @@ public final class WeightValues {
     private final Function<String, Quant.Format> format;
     private final Map<String, Value> dense = new HashMap<>();
     private Value frontier;
+    private Value gateFrontier, gate;
 
     public WeightValues(
             HloBuilder b, Map<String, Value> stored, Function<String, Quant.Format> format) {
@@ -44,10 +48,12 @@ public final class WeightValues {
         if (v == null) {
             Quant.Format f = format.apply(name);
             Value s = stored(name);
+            Value after = null;
             if (frontier != null && Quant.logicalDims(f, s).length >= 2) {
                 s = b.optimizationBarrier(s, frontier).get(0);
+                after = frontierGate();
             }
-            v = Quant.dequant(b, f, s);
+            v = Quant.dequant(b, f, s, after);
             dense.put(name, v);
         }
         return v;
@@ -109,6 +115,35 @@ public final class WeightValues {
                 return last;
             }
         };
+    }
+
+    /**
+     * An {@code i1} scalar computed from the frontier, false at run time: {@code frontier[0…0] >
+     * MAX_F32} (true only if the activation is +inf, when the output is garbage anyway). {@link
+     * Quant#dequant(HloBuilder, Quant.Format, Value, Value)} selects the weight's per-block scales
+     * (or a plain weight) against it, a data dependency no compiler can fold. The barrier alone is
+     * not enough on IREE: its StableHLO input conversion splits {@code optimization_barrier(w,
+     * frontier)} into one {@code util.optimization_barrier} per operand, which drops the tie, and
+     * IREE then decodes every weight at the start of the call (Qwen4-35B {@code prefill_32}: 80 f32
+     * expert stacks of 1 GiB live at once, a 94 GiB transient peak). One gate per frontier.
+     */
+    private Value frontierGate() {
+        if (gateFrontier != frontier) {
+            int rank = HloBuilder.dims(frontier).length;
+            Value first = frontier;
+            if (rank > 0) {
+                long[] limit = new long[rank];
+                Arrays.fill(limit, 1);
+                first = b.reshape(b.slice(frontier, new long[rank], limit));
+            }
+            gate =
+                    b.compare(
+                            HloBuilder.Cmp.GT,
+                            b.convert(first, FloatType.F32),
+                            b.scalar(FloatType.F32, Float.MAX_VALUE));
+            gateFrontier = frontier;
+        }
+        return gate;
     }
 
     private Value stored(String name) {
