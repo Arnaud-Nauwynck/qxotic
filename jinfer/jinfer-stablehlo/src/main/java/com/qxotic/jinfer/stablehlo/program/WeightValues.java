@@ -66,7 +66,8 @@ public final class WeightValues {
      */
     public Value linear(String name, Value x) {
         frontier = x;
-        return Linear.apply(b, x, get(name));
+        Value y = tiled(name, x);
+        return y != null ? y : Linear.apply(b, x, get(name));
     }
 
     /**
@@ -76,7 +77,47 @@ public final class WeightValues {
      */
     public Value linear(String name, Value x, String biasName) {
         frontier = x;
-        return Linear.apply(b, x, get(name), get(biasName));
+        Value y = tiled(name, x);
+        if (y == null) {
+            return Linear.apply(b, x, get(name), get(biasName));
+        }
+        Value bias = get(biasName);
+        return b.add(
+                y,
+                b.broadcastTo(
+                        b.convert(bias, HloBuilder.type(y).elementType()), HloBuilder.dims(y)));
+    }
+
+    /** The most rows of {@code x} a projection is tiled for ({@link #tiled}). */
+    static final long TILED_MAX_ROWS = 8;
+
+    /** Output rows per tile of {@link Linear#applyTiled}, when they divide the output. */
+    static final long TILE_ROWS = 32;
+
+    /**
+     * {@code x · Wᵀ} through {@link Linear#applyTiled} for a stored (not f32) matrix and an {@code
+     * x [T, in]} of at most {@link #TILED_MAX_ROWS} rows; {@code null} otherwise (or when the
+     * weight was already decoded for another use). On XLA CPU the dot does not take the decode as
+     * its operand: the whole f32 weight is written and read back, a matrix-vector product costing
+     * 6× the f32 one (Q4_K 9216×2560: 23.0 ms; f32 3.8 ms); decoding 32 rows at a time keeps each
+     * tile in cache, 7.1 ms ({@code QuantXlaBench}).
+     */
+    private Value tiled(String name, Value x) {
+        long[] xd = HloBuilder.dims(x);
+        if (xd.length != 2 || xd[0] > TILED_MAX_ROWS || dense.containsKey(name)) {
+            return null;
+        }
+        Quant.Format f = format.apply(name);
+        Value s = stored(name);
+        long[] logical = Quant.logicalDims(f, s);
+        if (f == Quant.Format.F32 || logical.length != 2) {
+            return null;
+        }
+        long tile = TILE_ROWS;
+        while (logical[0] % tile != 0) {
+            tile /= 2;
+        }
+        return tile < 8 ? null : Linear.applyTiled(b, x, f, s, tile);
     }
 
     /** Rows {@code indices} of table {@code name}, as f32. */

@@ -169,4 +169,61 @@ public class QuantTest {
         TensorType t = Quant.storage(f, 5, 4L * f.elementsPerBlock());
         assertArrayEquals(new long[] {5, 4, f.blockBytes()}, t.dims());
     }
+
+    /**
+     * {@link Linear#applyTiled}: the row-tiled decode + dot equals the dequantized weight's
+     * product, for block and float formats.
+     */
+    @ParameterizedTest
+    @EnumSource(
+            value = Quant.Format.class,
+            names = {"Q4_K", "Q6_K", "Q8_0", "BF16"})
+    void tiledProductMatchesDequantThenDot(Quant.Format f) {
+        long out = 48, in = 2L * Math.max(f.elementsPerBlock(), 32);
+        int rows = 3;
+        Random r = new Random(5);
+        TensorType st = Quant.storage(f, out, in);
+        byte[] raw =
+                f.isBlock()
+                        ? randomBlocks(f, out * in / f.elementsPerBlock(), r)
+                        : bf16Bytes(r, out * in);
+        float[] x = new float[Math.toIntExact(rows * in)];
+        for (int i = 0; i < x.length; i++) {
+            x[i] = r.nextFloat() * 2 - 1;
+        }
+        TensorType xt = TensorType.of(com.qxotic.jota.stablehlo.type.FloatType.F32, rows, in);
+        float[][] y = new float[2][];
+        for (int v = 0; v < 2; v++) {
+            HloModule m = new HloModule();
+            HloFunction fn = m.function("main");
+            var w = fn.arg("w", st);
+            var xv = fn.arg("x", xt);
+            var b = fn.body();
+            fn.returns(
+                    v == 0
+                            ? Linear.apply(b, xv, Quant.dequant(b, f, w))
+                            : Linear.applyTiled(b, xv, f, w, 16));
+            Program p = m.build();
+            Hlo.assertVerifies(p);
+            y[v] =
+                    Hlo.toFloats(
+                            Hlo.run(
+                                            p,
+                                            "main",
+                                            Tensor.of(new DenseElementsAttr(st, raw, false)),
+                                            Hlo.f32(x, rows, in))
+                                    .get(0));
+        }
+        Hlo.assertClose(y[0], y[1], 1e-5, 1e-5);
+    }
+
+    private static byte[] bf16Bytes(Random r, long n) {
+        byte[] q = new byte[Math.toIntExact(2 * n)];
+        for (int i = 0; i < n; i++) {
+            int bits = Float.floatToIntBits(r.nextFloat() - 0.5f) >>> 16;
+            q[2 * i] = (byte) bits;
+            q[2 * i + 1] = (byte) (bits >> 8);
+        }
+        return q;
+    }
 }

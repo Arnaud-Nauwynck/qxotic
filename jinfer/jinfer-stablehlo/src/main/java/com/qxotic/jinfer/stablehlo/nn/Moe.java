@@ -26,7 +26,7 @@ import java.util.function.UnaryOperator;
  *       than about half of them.
  *   <li>{@link Impl#LOOP}: a loop over the selected experts, each decoded alone and run on its rows
  *       only (about {@code min(T·K, E)} matrices read, {@code T·K} FFNs). {@link Impl#AUTO} picks
- *       it in place of the dense form ({@code 2·T·K > E}).
+ *       it whenever the stacks allow it.
  * </ul>
  *
  * The kernel sums the experts of a row in expert order, these forms in route order (gather, loop)
@@ -54,21 +54,21 @@ public final class Moe {
          */
         LOOP,
         /**
-         * {@link #GATHER} when {@code 2·T·K ≤ E}, else {@link #LOOP} (or {@link #DENSE}). The
-         * gather's cost grows with {@code T·K} (one expert decoded per route), the dense form's
-         * barely with {@code T} (every expert decoded once). One prefill call on jaxlib (raw
-         * weights, 12-08, after the dense dots took the weights first), the forms cross at {@code
-         * T·K ≈ 0.57E} (gpt-oss-20b, 32 experts top 4), {@code 0.75E} (Mellum, 64 top 8), {@code
-         * 0.76E} (Nemotron-3-Nano, 128 top 6) and {@code 0.68E} (Qwen3.5-35B-A3B, 256 top 8): e.g.
-         * Qwen3.5 at {@code T·K = E/4} 8.1 s gather against 20.3 s dense, at {@code T·K = E} 28.7 s
-         * against 19.4 s. XLA through the bazel-built PJRT plugin (the Java backend's) gives the
-         * same times within ~5%; IREE (llvm-cpu) is slower in both forms and crosses a little
-         * later, at {@code T·K ≈ 0.73–0.92E}, so the rule picks the faster form on all three in the
-         * 48 cases measured (4 models, {@code T} = 8, 32, 64, 128).
+         * {@link #LOOP} when the stacks allow it; else {@link #GATHER} when {@code 2·T·K ≤ E}, else
+         * {@link #DENSE}. The gather's cost grows with {@code T·K} (one expert decoded per route),
+         * the dense form's barely with {@code T} (every expert decoded once). One prefill call on
+         * jaxlib (raw weights, 12-08, after the dense dots took the weights first), the forms cross
+         * at {@code T·K ≈ 0.57E} (gpt-oss-20b, 32 experts top 4), {@code 0.75E} (Mellum, 64 top 8),
+         * {@code 0.76E} (Nemotron-3-Nano, 128 top 6) and {@code 0.68E} (Qwen3.5-35B-A3B, 256 top
+         * 8): e.g. Qwen3.5 at {@code T·K = E/4} 8.1 s gather against 20.3 s dense, at {@code T·K =
+         * E} 28.7 s against 19.4 s. XLA through the bazel-built PJRT plugin (the Java backend's)
+         * gives the same times within ~5%; IREE (llvm-cpu) is slower in both forms and crosses a
+         * little later, at {@code T·K ≈ 0.73–0.92E}, so the rule picks the faster form on all three
+         * in the 48 cases measured (4 models, {@code T} = 8, 32, 64, 128).
          *
-         * <p>Past the crossing it now picks {@link #LOOP} when the stacks allow it (else {@link
-         * #DENSE}): Qwen4-35B-A3B Q4_K_M (256 experts top 8) {@code prefill_32} on XLA CPU (bazel
-         * plugin, 8 cores, 12-15) 20.0 s dense against 7.5 s looped, decode unchanged (gather).
+         * <p>The loop beats both where measured: Qwen4-35B-A3B Q4_K_M (256 experts top 8) on XLA
+         * CPU (bazel plugin, 8 cores, 12-15), {@code prefill_32} 20.0 s dense against 7.5 s looped;
+         * decode (with tiled projections) 1.93 s a token gathered against 1.76 s looped.
          */
         AUTO
     }
@@ -483,9 +483,9 @@ public final class Moe {
         long rows = xd[0], dim = xd[1], k = rd[1], experts = up.count();
         if (impl == Impl.AUTO) {
             impl =
-                    2 * rows * k <= experts
-                            ? Impl.GATHER
-                            : loopable(gate, up, down, biases) ? Impl.LOOP : Impl.DENSE;
+                    loopable(gate, up, down, biases)
+                            ? Impl.LOOP
+                            : 2 * rows * k <= experts ? Impl.GATHER : Impl.DENSE;
         }
         if (impl == Impl.LOOP) {
             if (!loopable(gate, up, down, biases)) {
