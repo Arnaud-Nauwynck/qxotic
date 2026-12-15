@@ -105,6 +105,16 @@ class QuantXlaBench {
                     xb,
                     (b, w) -> Quant.dequantBlocks(b, f, w),
                     false);
+            for (long tile : new long[] {32, 128}) {
+                timeY(
+                        api,
+                        client,
+                        "tiled dequant + dot " + tile,
+                        rawT,
+                        wRaw,
+                        xb,
+                        (b, w, xv) -> Linear.applyTiled(b, xv, f, w, tile));
+            }
             time(
                     api,
                     client,
@@ -145,20 +155,45 @@ class QuantXlaBench {
             PjrtBuffer x,
             BiFunction<HloBuilder, Value, Value> weight,
             Boolean dot) {
+        timeY(
+                api,
+                client,
+                label,
+                wType,
+                w,
+                x,
+                (b, wv, xv) -> {
+                    Value dense = weight.apply(b, wv);
+                    return dot == null
+                            ? b.reduceSum(
+                                    dense,
+                                    java.util.stream.LongStream.range(
+                                                    1, HloBuilder.type(dense).rank())
+                                            .toArray())
+                            : dot ? Linear.apply(b, xv, dense) : Linear.applyBlocks(b, xv, dense);
+                });
+    }
+
+    /** The program's output, from the weight and {@code x [1, K]}. */
+    private interface Program {
+        Value build(HloBuilder b, Value w, Value x);
+    }
+
+    private static void timeY(
+            PjrtApi api,
+            PjrtClient client,
+            String label,
+            TensorType wType,
+            PjrtBuffer w,
+            PjrtBuffer x,
+            Program program) {
+        PjrtDevice device = client.devices().get(0);
         HloModule m = new HloModule("bench");
         HloFunction fn = m.function("main");
         Value wv = fn.arg("w", wType);
         Value xv = fn.arg("x", TensorType.of(FloatType.F32, 1, K));
         HloBuilder b = fn.body();
-        Value dense = weight.apply(b, wv);
-        Value y =
-                dot == null
-                        ? b.reduceSum(
-                                dense,
-                                java.util.stream.LongStream.range(1, HloBuilder.type(dense).rank())
-                                        .toArray())
-                        : dot ? Linear.apply(b, xv, dense) : Linear.applyBlocks(b, xv, dense);
-        fn.returns(y);
+        fn.returns(program.build(b, wv, xv));
         byte[] code =
                 XlaPrograms.encode(m.build(), XlaPrograms.Format.PORTABLE, XlaPrograms.target(api));
         try (PjrtLoadedExecutable exe =

@@ -37,6 +37,9 @@ class WeightValuesTest {
 
     private static final int D = 64;
 
+    /** Rows of x: more than {@link WeightValues#TILED_MAX_ROWS}, so no projection is tiled. */
+    private static final int T = (int) WeightValues.TILED_MAX_ROWS + 1;
+
     /** {@code w0} (read before any projection), {@code w1}, {@code w2}: Q8_0 [D, D]; n: f32 [D]. */
     private record Built(Program program, Value x, Value y, Map<String, Value> args) {}
 
@@ -46,7 +49,7 @@ class WeightValuesTest {
         HloBuilder b = fn.body();
         TensorType q = Quant.storage(Quant.Format.Q8_0, D, D);
         Map<String, Value> args = new LinkedHashMap<>();
-        Value x = fn.arg("x", TensorType.of(FloatType.F32, 2, D));
+        Value x = fn.arg("x", TensorType.of(FloatType.F32, T, D));
         for (String w : List.of("w0", "w1", "w2")) {
             args.put(w, fn.arg(w, q));
         }
@@ -64,7 +67,7 @@ class WeightValuesTest {
             y = wv.linear("w1", h);
             Value w2 = wv.get("w2"); // after w1's projection: frontier h
             Value z = Linear.apply(b, y, w2);
-            out = b.mul(z, b.broadcastTo(wv.get("n"), 2, D));
+            out = b.mul(z, b.broadcastTo(wv.get("n"), T, D));
         } else {
             Map<String, Value> d = new HashMap<>();
             for (var e : args.entrySet()) {
@@ -73,7 +76,7 @@ class WeightValuesTest {
             Value h = Linear.apply(b, x, d.get("w0"));
             y = Linear.apply(b, h, d.get("w1"));
             Value z = Linear.apply(b, y, d.get("w2"));
-            out = b.mul(z, b.broadcastTo(d.get("n"), 2, D));
+            out = b.mul(z, b.broadcastTo(d.get("n"), T, D));
         }
         fn.returns(out);
         return new Built(m.build(), x, y, args);
@@ -109,7 +112,7 @@ class WeightValuesTest {
     @Test
     void theValuesAreThoseOfAPlainDecode() {
         Random r = new Random(3);
-        Tensor x = Hlo.f32(Hlo.random(r, 2 * D, 1f), 2, D);
+        Tensor x = Hlo.f32(Hlo.random(r, T * D, 1f), T, D);
         TensorType q = Quant.storage(Quant.Format.Q8_0, D, D);
         Object[] inputs = new Object[5];
         inputs[0] = x;

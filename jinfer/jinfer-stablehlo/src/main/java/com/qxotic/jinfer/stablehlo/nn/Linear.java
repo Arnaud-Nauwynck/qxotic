@@ -2,6 +2,11 @@ package com.qxotic.jinfer.stablehlo.nn;
 
 import com.qxotic.jinfer.stablehlo.build.HloBuilder;
 import com.qxotic.jota.stablehlo.ir.Value;
+import com.qxotic.jota.stablehlo.type.ElementType;
+import com.qxotic.jota.stablehlo.type.IntegerType;
+import com.qxotic.jota.stablehlo.type.TensorType;
+import java.util.ArrayList;
+import java.util.List;
 
 /** Dense projections. Mirrors {@code com.qxotic.jinfer.kernels.MatMul.gemm / gemv}. */
 public final class Linear {
@@ -46,5 +51,68 @@ public final class Linear {
                 y,
                 b.broadcastTo(
                         b.convert(bias, HloBuilder.type(y).elementType()), HloBuilder.dims(y)));
+    }
+
+    /**
+     * {@code x · Wᵀ} ({@code x [T, in]}) for a weight {@code stored} in format {@code f} ({@code
+     * [out, ...]}), decoded {@code tileRows} output rows at a time in a {@code stablehlo.while}:
+     * each step slices the stored rows, decodes them (a tile that stays in cache) and multiplies
+     * them, instead of writing the whole f32 weight to memory and reading it back ({@code tileRows}
+     * must divide {@code out}). The tile is the dot's left operand, contracted on its last axis,
+     * and the small {@code [tile, T]} result is transposed into place.
+     */
+    public static Value applyTiled(
+            HloBuilder b, Value x, Quant.Format f, Value stored, long tileRows) {
+        long[] sd = HloBuilder.dims(stored);
+        long out = sd[0];
+        if (out % tileRows != 0) {
+            throw new IllegalArgumentException(tileRows + " rows do not divide " + out);
+        }
+        long rows = HloBuilder.dims(x)[0];
+        ElementType et = HloBuilder.type(x).elementType();
+        IntegerType i32 = IntegerType.I32;
+        long[] tileDims = sd.clone();
+        tileDims[0] = tileRows;
+        List<Value> result =
+                b.whileLoop(
+                        List.of(
+                                b.scalar(i32, 0),
+                                x,
+                                stored,
+                                b.constant(TensorType.of(et, rows, out), 0)),
+                        c -> c.b().compare(HloBuilder.Cmp.LT, c.arg(0), c.b().scalar(i32, out)),
+                        c -> {
+                            HloBuilder bb = c.b();
+                            Value r = c.arg(0);
+                            Value zero = bb.scalar(i32, 0);
+                            List<Value> at = new ArrayList<>();
+                            at.add(r);
+                            for (int i = 1; i < sd.length; i++) {
+                                at.add(zero);
+                            }
+                            Value w =
+                                    bb.convert(
+                                            Quant.dequant(
+                                                    bb, f, bb.dynamicSlice(c.arg(2), at, tileDims)),
+                                            et);
+                            Value xv = c.arg(1);
+                            Value y =
+                                    bb.transpose(
+                                            bb.dotGeneral(
+                                                    w,
+                                                    xv,
+                                                    new long[0],
+                                                    new long[0],
+                                                    new long[] {1},
+                                                    new long[] {1}),
+                                            1,
+                                            0); // [T, tile]
+                            return List.of(
+                                    bb.add(r, bb.scalar(i32, tileRows)),
+                                    xv,
+                                    c.arg(2),
+                                    bb.dynamicUpdateSlice(c.arg(3), y, List.of(zero, r)));
+                        });
+        return result.get(3);
     }
 }
