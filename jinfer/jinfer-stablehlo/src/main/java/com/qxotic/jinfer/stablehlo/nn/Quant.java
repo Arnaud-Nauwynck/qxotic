@@ -8,6 +8,7 @@ import com.qxotic.jota.stablehlo.type.FloatType;
 import com.qxotic.jota.stablehlo.type.IntegerType;
 import com.qxotic.jota.stablehlo.type.TensorType;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -154,10 +155,21 @@ public final class Quant {
 
     /** {@code stored} (see {@link #storage}) as f32 of its logical dims. */
     public static Value dequant(HloBuilder b, Format f, Value stored) {
+        return dequant(b, f, stored, null);
+    }
+
+    /**
+     * {@link #dequant}, made data-dependent on {@code gate} (an {@code i1} scalar that is false at
+     * run time; null: none) so the decode cannot be scheduled before {@code gate} is computed. A
+     * plain value is selected against it ({@code gate ? 0 : stored}, fused into the convert); a
+     * block format selects only its per-block scales, the small tensors behind {@link #perBlock}'s
+     * barrier, so the stored bytes are never copied.
+     */
+    public static Value dequant(HloBuilder b, Format f, Value stored, Value gate) {
         if (!f.isBlock()) {
-            return b.convert(stored, FloatType.F32);
+            return b.convert(gated(b, gate, stored), FloatType.F32);
         }
-        return b.reshape(dequantBlocks(b, f, stored), logicalDims(f, stored));
+        return b.reshape(dequantBlocks(b, f, stored, gate), logicalDims(f, stored));
     }
 
     /**
@@ -192,26 +204,46 @@ public final class Quant {
      * reshapes out of the element-wise decode, which backends fuse into one loop.
      */
     public static Value dequantBlocks(HloBuilder b, Format f, Value stored) {
+        return dequantBlocks(b, f, stored, null);
+    }
+
+    /**
+     * {@link #dequantBlocks}, its per-block scales gated as in {@link #dequant(HloBuilder, Format,
+     * Value, Value)}.
+     */
+    public static Value dequantBlocks(HloBuilder b, Format f, Value stored, Value gate) {
         long[] lead = Arrays.copyOf(HloBuilder.dims(stored), HloBuilder.dims(stored).length - 1);
         return switch (f) {
-            case Q8_0 -> q8_0(b, stored, lead);
-            case Q4_0 -> q4_0(b, stored, lead);
-            case Q4_1 -> q4_1(b, stored, lead);
-            case Q5_0 -> q5_0(b, stored, lead);
-            case Q5_1 -> q5_1(b, stored, lead);
-            case MXFP4 -> mxfp4(b, stored, lead);
-            case NVFP4 -> nvfp4(b, stored, lead);
-            case Q1_0 -> q1_0(b, stored, lead);
-            case Q2_0 -> q2(b, stored, lead, 64);
-            case PQ2_0 -> q2(b, stored, lead, 128);
+            case Q8_0 -> q8_0(b, stored, lead, gate);
+            case Q4_0 -> q4_0(b, stored, lead, gate);
+            case Q4_1 -> q4_1(b, stored, lead, gate);
+            case Q5_0 -> q5_0(b, stored, lead, gate);
+            case Q5_1 -> q5_1(b, stored, lead, gate);
+            case MXFP4 -> mxfp4(b, stored, lead, gate);
+            case NVFP4 -> nvfp4(b, stored, lead, gate);
+            case Q1_0 -> q1_0(b, stored, lead, gate);
+            case Q2_0 -> q2(b, stored, lead, 64, gate);
+            case PQ2_0 -> q2(b, stored, lead, 128, gate);
             case PTQ1_0 ->
-                    ternary(b, stored, lead, 26, new int[][] {{0, 16, 5}, {16, 8, 5}, {24, 2, 4}});
+                    ternary(
+                            b,
+                            stored,
+                            lead,
+                            26,
+                            new int[][] {{0, 16, 5}, {16, 8, 5}, {24, 2, 4}},
+                            gate);
             case TQ1_0 ->
-                    ternary(b, stored, lead, 52, new int[][] {{0, 32, 5}, {32, 16, 5}, {48, 4, 4}});
-            case TQ2_0 -> tq2_0(b, stored, lead);
-            case Q4_K -> q4_k(b, stored, lead);
-            case Q5_K -> q5_k(b, stored, lead);
-            case Q6_K -> q6_k(b, stored, lead);
+                    ternary(
+                            b,
+                            stored,
+                            lead,
+                            52,
+                            new int[][] {{0, 32, 5}, {32, 16, 5}, {48, 4, 4}},
+                            gate);
+            case TQ2_0 -> tq2_0(b, stored, lead, gate);
+            case Q4_K -> q4_k(b, stored, lead, gate);
+            case Q5_K -> q5_k(b, stored, lead, gate);
+            case Q6_K -> q6_k(b, stored, lead, gate);
             default -> throw new IllegalArgumentException(f + " is not a block format");
         };
     }
@@ -220,9 +252,23 @@ public final class Quant {
     // Per-block values (f16 scales, unpacked 6-bit scales) go through an optimization_barrier:
     // computed once per block, not re-derived for every element of a fused decode loop.
 
+    /** Per-block values behind an optimization_barrier, each first gated ({@link #gated}). */
+    private static List<Value> perBlock(HloBuilder b, Value gate, Value... values) {
+        Value[] v = values.clone();
+        for (int i = 0; i < v.length; i++) {
+            v[i] = gated(b, gate, v[i]);
+        }
+        return b.optimizationBarrier(v);
+    }
+
+    /** {@code gate ? 0 : v}; {@code v} when {@code gate} is null. */
+    private static Value gated(HloBuilder b, Value gate, Value v) {
+        return gate == null ? v : b.select(gate, b.splatLike(v, 0), v);
+    }
+
     /** {@code [L..., nb, 34]}: f16 d, int8 qs[32]; v = q·d. */
-    private static Value q8_0(HloBuilder b, Value raw, long[] lead) {
-        Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
+    private static Value q8_0(HloBuilder b, Value raw, long[] lead, Value gate) {
+        Value d = perBlock(b, gate, f16(b, raw, 0, lead)).get(0);
         Value q = b.convert(bytes(b, raw, 2, 34), FloatType.F32);
         return b.mul(q, expand(b, d, dims(lead, 32)));
     }
@@ -232,36 +278,34 @@ public final class Quant {
     // the little-endian u32 qh.
 
     /** {@code [L..., nb, 18]}: f16 d, qs[16]; v = (q − 8)·d. */
-    private static Value q4_0(HloBuilder b, Value raw, long[] lead) {
-        Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
+    private static Value q4_0(HloBuilder b, Value raw, long[] lead, Value gate) {
+        Value d = perBlock(b, gate, f16(b, raw, 0, lead)).get(0);
         long[] es = dims(lead, 2, 16);
         Value q = b.sub(halves(b, bytes(b, raw, 2, 18), lead), i32(b, es, 8));
         return b.mul(b.convert(q, FloatType.F32), expand(b, d, es));
     }
 
     /** {@code [L..., nb, 20]}: f16 d, f16 m, qs[16]; v = d·q + m. */
-    private static Value q4_1(HloBuilder b, Value raw, long[] lead) {
+    private static Value q4_1(HloBuilder b, Value raw, long[] lead, Value gate) {
         Value[] dm =
-                b.optimizationBarrier(f16(b, raw, 0, lead), f16(b, raw, 2, lead))
-                        .toArray(Value[]::new);
+                perBlock(b, gate, f16(b, raw, 0, lead), f16(b, raw, 2, lead)).toArray(Value[]::new);
         long[] es = dims(lead, 2, 16);
         Value q = b.convert(halves(b, bytes(b, raw, 4, 20), lead), FloatType.F32);
         return b.add(b.mul(expand(b, dm[0], es), q), expand(b, dm[1], es));
     }
 
     /** {@code [L..., nb, 22]}: f16 d, u32 qh, qs[16]; v = ((q | h<<4) − 16)·d. */
-    private static Value q5_0(HloBuilder b, Value raw, long[] lead) {
-        Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
+    private static Value q5_0(HloBuilder b, Value raw, long[] lead, Value gate) {
+        Value d = perBlock(b, gate, f16(b, raw, 0, lead)).get(0);
         long[] es = dims(lead, 2, 16);
         Value q = fifthBit(b, raw, 2, halves(b, bytes(b, raw, 6, 22), lead), lead);
         return b.mul(b.convert(b.sub(q, i32(b, es, 16)), FloatType.F32), expand(b, d, es));
     }
 
     /** {@code [L..., nb, 24]}: f16 d, f16 m, u32 qh, qs[16]; v = (q | h<<4)·d + m. */
-    private static Value q5_1(HloBuilder b, Value raw, long[] lead) {
+    private static Value q5_1(HloBuilder b, Value raw, long[] lead, Value gate) {
         Value[] dm =
-                b.optimizationBarrier(f16(b, raw, 0, lead), f16(b, raw, 2, lead))
-                        .toArray(Value[]::new);
+                perBlock(b, gate, f16(b, raw, 0, lead), f16(b, raw, 2, lead)).toArray(Value[]::new);
         long[] es = dims(lead, 2, 16);
         Value q = fifthBit(b, raw, 4, halves(b, bytes(b, raw, 8, 24), lead), lead);
         return b.add(
@@ -273,14 +317,14 @@ public final class Quant {
      * {@code Convert.dequantMxfp4}'s scale bits ({@code e < 2}: subnormal {@code 0x200000 << e},
      * else {@code (e − 1) << 23}).
      */
-    private static Value mxfp4(HloBuilder b, Value raw, long[] lead) {
+    private static Value mxfp4(HloBuilder b, Value raw, long[] lead, Value gate) {
         Value e = b.reshape(u8(b, bytes(b, raw, 0, 1)), lead);
         Value bits =
                 b.select(
                         b.compare(HloBuilder.Cmp.LT, e, b.splatLike(e, 2)),
                         b.shiftLeft(b.splatLike(e, 0x00200000), e),
                         b.shiftLeft(b.sub(e, b.splatLike(e, 1)), b.splatLike(e, 23)));
-        Value scale = b.optimizationBarrier(b.bitcastConvert(bits, FloatType.F32)).get(0);
+        Value scale = perBlock(b, gate, b.bitcastConvert(bits, FloatType.F32)).get(0);
         long[] es = dims(lead, 2, 16);
         Value v = e2m1(b, halves(b, bytes(b, raw, 1, 17), lead));
         return b.mul(b.convert(v, FloatType.F32), expand(b, scale, es));
@@ -291,10 +335,10 @@ public final class Quant {
      * (element {@code (s, half, j)}: low or high nibble of {@code qs[8s + j]}); v = value(code)·d_s
      * ({@code MatMul.getNvfp4}).
      */
-    private static Value nvfp4(HloBuilder b, Value raw, long[] lead) {
+    private static Value nvfp4(HloBuilder b, Value raw, long[] lead, Value gate) {
         long[] four = dims(lead, 4);
         Value x = u8(b, bytes(b, raw, 0, 4));
-        Value d = b.optimizationBarrier(ue4m3(b, x, four)).get(0);
+        Value d = perBlock(b, gate, ue4m3(b, x, four)).get(0);
         long[] es = dims(lead, 4, 2, 8);
         Value q = expand(b, b.reshape(u8(b, bytes(b, raw, 4, 36)), dims(lead, 4, 1, 8)), es);
         Value v = e2m1(b, nibble(b, q, lead.length + 1));
@@ -305,8 +349,8 @@ public final class Quant {
     // codes, then one f32 multiply by the block's f16 scale (exact, as in the scalar decoders).
 
     /** {@code [L..., nb, 18]}: f16 d, sign bits[16] (LSB first); v = bit ? d : −d. */
-    private static Value q1_0(HloBuilder b, Value raw, long[] lead) {
-        Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
+    private static Value q1_0(HloBuilder b, Value raw, long[] lead, Value gate) {
+        Value d = perBlock(b, gate, f16(b, raw, 0, lead)).get(0);
         long[] es = dims(lead, 16, 8);
         Value q = expand(b, b.reshape(u8(b, bytes(b, raw, 2, 18)), dims(lead, 16, 1)), es);
         Value bit =
@@ -321,8 +365,8 @@ public final class Quant {
      * Q2_0 ({@code qk} 64) / PQ2_0 (128): {@code [L..., nb, 2 + qk/4]}: f16 d, 2-bit codes LSB
      * first (element {@code 4j + c}: bits {@code 2c, 2c+1} of byte {@code j}); v = (code − 1)·d.
      */
-    private static Value q2(HloBuilder b, Value raw, long[] lead, int qk) {
-        Value d = b.optimizationBarrier(f16(b, raw, 0, lead)).get(0);
+    private static Value q2(HloBuilder b, Value raw, long[] lead, int qk, Value gate) {
+        Value d = perBlock(b, gate, f16(b, raw, 0, lead)).get(0);
         long[] es = dims(lead, qk / 4, 4);
         Value q =
                 expand(
@@ -338,8 +382,8 @@ public final class Quant {
      * {@code [L..., nb, 66]}: 2-bit codes[64], f16 d; element {@code (h, s, j)} = {@code 128h + 32s
      * + j} is bits {@code 2s, 2s+1} of byte {@code 32h + j}; v = (code − 1)·d.
      */
-    private static Value tq2_0(HloBuilder b, Value raw, long[] lead) {
-        Value d = b.optimizationBarrier(f16(b, raw, 64, lead)).get(0);
+    private static Value tq2_0(HloBuilder b, Value raw, long[] lead, Value gate) {
+        Value d = perBlock(b, gate, f16(b, raw, 64, lead)).get(0);
         long[] es = dims(lead, 2, 4, 32);
         Value q = expand(b, b.reshape(u8(b, bytes(b, raw, 0, 64)), dims(lead, 2, 1, 32)), es);
         Value shift = b.mul(b.iota(IntegerType.I32, lead.length + 1, es), i32(b, es, 2));
@@ -353,8 +397,9 @@ public final class Quant {
      * m}: {@code q = (byte·3^n') & 255}, trit {@code (3q) >> 8}; v = (trit − 1)·d, f16 d at {@code
      * dAt}. The stages are concatenated in element order.
      */
-    private static Value ternary(HloBuilder b, Value raw, long[] lead, int dAt, int[][] stages) {
-        Value d = b.optimizationBarrier(f16(b, raw, dAt, lead)).get(0);
+    private static Value ternary(
+            HloBuilder b, Value raw, long[] lead, int dAt, int[][] stages, Value gate) {
+        Value d = perBlock(b, gate, f16(b, raw, dAt, lead)).get(0);
         int[] pow3 = {1, 3, 9, 27, 81};
         Value[] parts = new Value[stages.length];
         long total = 0;
@@ -451,8 +496,8 @@ public final class Quant {
      * {@code (g, half, e)} is the low ({@code half = 0}) or high nibble of byte {@code 32g + e}, in
      * sub-block {@code 2g + half}; v = d·sc·q − dmin·mn.
      */
-    private static Value q4_k(HloBuilder b, Value raw, long[] lead) {
-        Value[] dm = scalesAndMins(b, raw, lead);
+    private static Value q4_k(HloBuilder b, Value raw, long[] lead, Value gate) {
+        Value[] dm = scalesAndMins(b, raw, lead, gate);
         return kQuant(b, nibblePairs(b, bytes(b, raw, 16, 144), lead), dm, lead);
     }
 
@@ -460,8 +505,8 @@ public final class Quant {
      * {@code [L..., nb, 176]}: Q4_K plus qh[32] at 16, nibbles at 48; the fifth bit of element
      * {@code (g, half, e)} is bit {@code 2g + half} of {@code qh[e]}.
      */
-    private static Value q5_k(HloBuilder b, Value raw, long[] lead) {
-        Value[] dm = scalesAndMins(b, raw, lead);
+    private static Value q5_k(HloBuilder b, Value raw, long[] lead, Value gate) {
+        Value[] dm = scalesAndMins(b, raw, lead, gate);
         Value q = nibblePairs(b, bytes(b, raw, 48, 176), lead);
         long[] es = dims(lead, 4, 2, 32);
         Value qh = expand(b, b.reshape(u8(b, bytes(b, raw, 16, 48)), dims(lead, 1, 1, 32)), es);
@@ -479,7 +524,7 @@ public final class Quant {
      * = 0}) or high nibble of {@code ql[64h + 32c + 16·half + e]} and bits {@code 2k, 2k+1} of
      * {@code qh[32h + 16·half + e]}; its scale is {@code sc[8h + 2k + half]}; v = d·sc·(q − 32).
      */
-    private static Value q6_k(HloBuilder b, Value raw, long[] lead) {
+    private static Value q6_k(HloBuilder b, Value raw, long[] lead, Value gate) {
         long[] es = dims(lead, 2, 2, 2, 2, 16);
         int h = lead.length;
         Value ql =
@@ -499,12 +544,12 @@ public final class Quant {
         Value d = f16(b, raw, 208, lead);
         Value sc = b.convert(bytes(b, raw, 192, 208), FloatType.F32);
         Value s = b.mul(expand(b, d, dims(lead, 16)), sc);
-        s = b.optimizationBarrier(b.reshape(s, dims(lead, 2, 2, 2, 2))).get(0);
+        s = perBlock(b, gate, b.reshape(s, dims(lead, 2, 2, 2, 2))).get(0);
         return b.mul(b.convert(q, FloatType.F32), expand(b, s, es));
     }
 
     /** The k-quant {@code (d·sc, dmin·mn)} per sub-block, {@code [L..., nb, 4, 2]} each. */
-    private static Value[] scalesAndMins(HloBuilder b, Value raw, long[] lead) {
+    private static Value[] scalesAndMins(HloBuilder b, Value raw, long[] lead, Value gate) {
         Value s = u8(b, bytes(b, raw, 4, 16));
         int axis = lead.length;
         Value a = b.sliceAxis(s, axis, 0, 4);
@@ -525,7 +570,9 @@ public final class Quant {
         Value d = expand(b, f16(b, raw, 0, lead), eight);
         Value dmin = expand(b, f16(b, raw, 2, lead), eight);
         long[] pairs = dims(lead, 4, 2);
-        return b.optimizationBarrier(
+        return perBlock(
+                        b,
+                        gate,
                         b.reshape(b.mul(d, b.convert(sc, FloatType.F32)), pairs),
                         b.reshape(b.mul(dmin, b.convert(mn, FloatType.F32)), pairs))
                 .toArray(Value[]::new);

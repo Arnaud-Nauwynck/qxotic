@@ -91,8 +91,64 @@ public final class IreeDevice implements AutoCloseable {
     }
 
     /** Calls {@code function} (e.g. {@code module.main}) of a loaded session. */
+    /**
+     * Binds {@code tensor}'s memory to this device without copying it (local CPU devices), for
+     * {@link IreeModule#call(String, List, List)}: a large constant input, such as a weight, then
+     * crosses to the device once instead of on every call. The memory must be native, 64-byte
+     * aligned, and stay valid and unmodified until the returned tensor is closed.
+     *
+     * @throws UnsupportedOperationException if the runtime library predates shim ABI 2
+     */
+    public synchronized DeviceTensor importHost(HostTensor tensor) {
+        ensureOpen();
+        if (!lib.supportsImport()) {
+            throw new UnsupportedOperationException(
+                    lib.path() + " has shim ABI " + lib.abiVersion() + ", import needs 2");
+        }
+        MemorySegment data = tensor.data();
+        if (!data.isNative() || data.address() % 64 != 0) {
+            throw new IllegalArgumentException(
+                    "importHost needs native memory aligned to 64 bytes, got " + data);
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(ADDRESS);
+            lib.check(
+                    (MemorySegment)
+                            lib.bufferViewImport.invokeExact(
+                                    device,
+                                    arena.allocateFrom(JAVA_LONG, tensor.shape()),
+                                    (long) tensor.shape().length,
+                                    tensor.elementType(),
+                                    data,
+                                    data.byteSize(),
+                                    out),
+                    "IREE buffer import");
+            return new DeviceTensor(this, tensor, out.get(ADDRESS, 0));
+        } catch (IreeRuntimeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IreeRuntimeException("IREE buffer import", t);
+        }
+    }
+
+    synchronized void releaseView(MemorySegment view) {
+        try {
+            lib.bufferViewRelease.invokeExact(view);
+        } catch (Throwable t) {
+            throw new IreeRuntimeException("IREE buffer view release", t);
+        }
+    }
+
     synchronized List<HostTensor> call(
             MemorySegment session, String function, List<HostTensor> inputs) {
+        return call(session, function, List.of(), inputs);
+    }
+
+    synchronized List<HostTensor> call(
+            MemorySegment session,
+            String function,
+            List<DeviceTensor> resident,
+            List<HostTensor> inputs) {
         ensureOpen();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment out = arena.allocate(ADDRESS);
@@ -102,6 +158,16 @@ public final class IreeDevice implements AutoCloseable {
                     "IREE call '" + function + "'");
             MemorySegment call = out.get(ADDRESS, 0);
             try {
+                for (int i = 0; i < resident.size(); i++) {
+                    DeviceTensor r = resident.get(i);
+                    if (r.device() != this) {
+                        throw new IllegalArgumentException(
+                                "resident input " + i + " belongs to another device");
+                    }
+                    lib.check(
+                            (MemorySegment) lib.callPushBufferView.invokeExact(call, r.view()),
+                            "IREE resident input " + i + " of '" + function + "'");
+                }
                 for (int i = 0; i < inputs.size(); i++) {
                     HostTensor in = inputs.get(i);
                     MemorySegment shape = arena.allocateFrom(JAVA_LONG, in.shape());
@@ -118,7 +184,7 @@ public final class IreeDevice implements AutoCloseable {
                                             in.elementType(),
                                             data,
                                             data.byteSize()),
-                            "IREE input " + i + " of '" + function + "'");
+                            "IREE input " + (resident.size() + i) + " of '" + function + "'");
                 }
                 lib.check(
                         (MemorySegment) lib.callInvoke.invokeExact(call),

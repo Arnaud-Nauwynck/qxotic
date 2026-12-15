@@ -5,6 +5,7 @@ import com.qxotic.jinfer.stablehlo.program.ProgramManifest.EntryPoint;
 import com.qxotic.jinfer.stablehlo.program.ProgramManifest.Slot;
 import com.qxotic.jota.runtime.iree.IreeConfig;
 import com.qxotic.jota.runtime.iree.compiler.IreeCompiler;
+import com.qxotic.jota.runtime.iree.runtime.DeviceTensor;
 import com.qxotic.jota.runtime.iree.runtime.HostTensor;
 import com.qxotic.jota.runtime.iree.runtime.IreeDevice;
 import com.qxotic.jota.runtime.iree.runtime.IreeElementType;
@@ -40,8 +41,10 @@ import java.util.Map;
  * <p>{@link #vmfb()} is the ahead-of-time artifact: with the {@link
  * com.qxotic.jinfer.stablehlo.program.ProgramManifest} and the weights it runs without jinfer.
  *
- * <p>Limit of the runtime API used ({@code IreeModule.call} on host tensors): weights and state
- * cross host ↔ device on every call. Correct, slow for large models.
+ * <p>Weights are copied once into a 64-byte-aligned host arena and, with a runtime library of shim
+ * ABI 2 or later, bound to the device without a copy ({@link IreeDevice#importHost}): a call then
+ * passes them as is. An older library copies every weight to a new device buffer on each call
+ * (Qwen4-35B: 38 GB per call). State and inputs still cross host ↔ device on every call.
  */
 public final class IreeHloRunner extends HloRunner {
 
@@ -51,6 +54,10 @@ public final class IreeHloRunner extends HloRunner {
     private final String prefix;
     private final Arena weightArena = Arena.ofShared();
     private final HostTensor[] weights;
+
+    /** The weights bound to the device, or null without import support. */
+    private final DeviceTensor[] resident;
+
     private List<HostTensor> state = new ArrayList<>();
     private final Map<String, Object> description = new LinkedHashMap<>();
 
@@ -92,6 +99,8 @@ public final class IreeHloRunner extends HloRunner {
         this.module = device.load(vmfb);
         this.prefix = model.program().name().orElse("module") + ".";
         this.weights = new HostTensor[manifest.weights().size()];
+        this.resident = lib.supportsImport() ? new DeviceTensor[weights.length] : null;
+        description.put("weights_resident", resident != null);
         start();
     }
 
@@ -179,6 +188,12 @@ public final class IreeHloRunner extends HloRunner {
         copy = copy.asSlice(0, data.byteSize()).copyFrom(data);
         weights[index] =
                 new HostTensor(elementType(slot.type().elementType()), slot.type().dims(), copy);
+        if (resident != null) {
+            if (resident[index] != null) {
+                resident[index].close();
+            }
+            resident[index] = device.importHost(weights[index]);
+        }
     }
 
     @Override
@@ -213,12 +228,17 @@ public final class IreeHloRunner extends HloRunner {
     @Override
     protected MemorySegment invoke(EntryPoint entry, List<HostArgument> inputs, Arena arena) {
         List<HostTensor> args = new ArrayList<>();
+        List<DeviceTensor> bound = new ArrayList<>();
         for (int i = 0; i < weights.length; i++) {
             if (weights[i] == null) {
                 throw new IllegalStateException(
                         "weight " + manifest.weights().get(i).name() + " is not bound");
             }
-            args.add(weights[i]);
+            if (resident != null) {
+                bound.add(resident[i]);
+            } else {
+                args.add(weights[i]);
+            }
         }
         args.addAll(state);
         {
@@ -227,7 +247,7 @@ public final class IreeHloRunner extends HloRunner {
                         new HostTensor(
                                 elementType(a.type().elementType()), a.type().dims(), a.data()));
             }
-            List<HostTensor> out = module.call(prefix + entry.function(), args);
+            List<HostTensor> out = module.call(prefix + entry.function(), bound, args);
             state = new ArrayList<>(out.subList(1, out.size()));
             MemorySegment first = out.get(0).data();
             return arena.allocate(Math.max(1, first.byteSize()), 64)
@@ -270,6 +290,13 @@ public final class IreeHloRunner extends HloRunner {
     @Override
     protected void closeBackend() {
         module.close();
+        if (resident != null) {
+            for (DeviceTensor r : resident) {
+                if (r != null) {
+                    r.close();
+                }
+            }
+        }
         device.close();
         weightArena.close();
     }
