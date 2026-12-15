@@ -148,6 +148,11 @@ class Qwen4ExpHloParityTest {
     }
 
     @Test
+    void expertLoopMatchesTheJavaModel() {
+        check(Variant.SEPARATE, Moe.Impl.LOOP);
+    }
+
+    @Test
     void scaledPleTableMatchesTheJavaModel() {
         check(Variant.MERGED_SCALED, Moe.Impl.DENSE);
     }

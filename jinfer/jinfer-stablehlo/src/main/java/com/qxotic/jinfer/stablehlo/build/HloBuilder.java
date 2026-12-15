@@ -728,6 +728,43 @@ public final class HloBuilder {
                 sliceAxis(sort.result(0), last, 0, k), sliceAxis(sort.result(1), last, 0, k));
     }
 
+    /**
+     * A stable {@code stablehlo.sort} of rank-1 {@code keys}, ascending, carrying {@code values}
+     * (same length) along: the sorted keys first, then the values in the keys' new order.
+     */
+    public List<Value> sortAscending(Value keys, Value... values) {
+        TensorType kt = type(keys);
+        if (kt.rank() != 1) {
+            throw new IllegalArgumentException("sortAscending: keys must be rank 1: " + kt.mlir());
+        }
+        List<Value> operands = new ArrayList<>();
+        operands.add(keys);
+        operands.addAll(List.of(values));
+        Block cmp = new Block();
+        Value a = null, bv = null;
+        for (Value v : operands) {
+            TensorType s = TensorType.of(type(v).elementType());
+            Value l = cmp.addArgument(s, null);
+            Value r = cmp.addArgument(s, null);
+            if (a == null) {
+                a = l;
+                bv = r;
+            }
+        }
+        HloBuilder cb = new HloBuilder(cmp);
+        Value lt = cb.compare(Cmp.LT, a, bv);
+        cb.emit("stablehlo.return", List.of(lt), List.of(), List.of(), List.of());
+        return emit(
+                        "stablehlo.sort",
+                        operands,
+                        operands.stream().map(Value::type).toList(),
+                        List.of(
+                                new NamedAttribute("dimension", IntegerAttr.i64(0)),
+                                new NamedAttribute("is_stable", BoolAttr.TRUE)),
+                        List.of(Region.of(cmp)))
+                .results();
+    }
+
     /** {@code chlo.top_k} (text and XLA only: no portable artifact, see {@link #topK}). */
     public TopK topKChlo(Value x, long k) {
         TensorType t = type(x);
