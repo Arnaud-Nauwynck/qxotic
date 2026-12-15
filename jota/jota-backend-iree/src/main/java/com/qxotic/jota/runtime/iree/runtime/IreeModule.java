@@ -55,6 +55,38 @@ public final class IreeModule implements AutoCloseable {
         return device.call(s, function, resident, inputs);
     }
 
+    /**
+     * A call's outputs: the first ones copied to the host, the rest kept on the device (the caller
+     * closes those).
+     */
+    public record Outputs(List<HostTensor> read, List<DeviceTensor> kept) {
+
+        public Outputs {
+            read = List.copyOf(read);
+            kept = List.copyOf(kept);
+        }
+    }
+
+    /**
+     * {@link #call(String, List, List)} copying only the first {@code read} outputs to the host and
+     * keeping the others on the device, to pass back to a later call as {@code resident} without a
+     * round trip through host memory (shim ABI 3).
+     */
+    public Outputs call(
+            String function, List<DeviceTensor> resident, List<HostTensor> inputs, int read) {
+        if (read < 0) {
+            throw new IllegalArgumentException("read < 0: " + read);
+        }
+        MemorySegment s;
+        synchronized (this) {
+            s = session;
+        }
+        if (s == null) {
+            throw new IllegalStateException("IREE module is closed");
+        }
+        return device.call(s, function, resident, inputs, read);
+    }
+
     @Override
     public synchronized void close() {
         if (session != null) {
