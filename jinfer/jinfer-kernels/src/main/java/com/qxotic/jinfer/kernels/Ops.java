@@ -650,6 +650,12 @@ public final class Ops {
                                 u.vseg(),
                                 u.vbase() + (thatOffset + i) * Float.BYTES,
                                 ByteOrder.LITTLE_ENDIAN);
+                if (EXACT_SIGMOID) { // folded: a static final
+                    gv.mul(sigmoidExactVec(gv))
+                            .mul(uv)
+                            .intoMemorySegment(g.vseg(), thisByte, ByteOrder.LITTLE_ENDIAN);
+                    continue;
+                }
                 FloatVector y = gv.mul(0.5f).max(-TANH_CUTOFF).min(TANH_CUTOFF); // tanh input = g/2
                 FloatVector y2 = y.mul(y);
                 FloatVector num =
@@ -739,10 +745,32 @@ public final class Ops {
         return g.mul(sigmoidVec(g));
     }
 
-    /** Vectorized sigmoid {@code 0.5+0.5*tanh(x/2)}: within ~1e-5 of 1/(1+e^-x), absolute. */
+    /**
+     * {@code -Djinfer.exactSigmoid=true}: {@link #sigmoidVec} (so {@link #siluVec}) and the SwiGLU
+     * loop of {@link #siluMultiplyInPlace} compute {@code 1/(1+e^-x)} with the Vector API's EXP
+     * instead of the rational tanh. For parity checks against an exact reference (an exported
+     * StableHLO program, llama.cpp), where a big MoE turns the ~1e-5 into routing flips at
+     * near-ties. Default off: the rational form is faster and needs no EXP intrinsic.
+     */
+    static final boolean EXACT_SIGMOID = Boolean.getBoolean("jinfer.exactSigmoid");
+
+    /**
+     * Vectorized sigmoid {@code 0.5+0.5*tanh(x/2)}: within ~1e-5 of 1/(1+e^-x), absolute; exactly
+     * {@code 1/(1+e^-x)} with {@link #EXACT_SIGMOID}.
+     */
     @AlwaysInline("hot Vector API helper: escaping FloatVector boxes per call")
     static FloatVector sigmoidVec(FloatVector x) {
+        if (EXACT_SIGMOID) {
+            return sigmoidExactVec(x);
+        }
         return tanhVec(x.mul(0.5f)).mul(0.5f).add(0.5f);
+    }
+
+    /** {@code 1/(1+e^-x)} lane-wise, with the Vector API's EXP ({@link #EXACT_SIGMOID}). */
+    @AlwaysInline("hot Vector API helper: escaping FloatVector boxes per call")
+    static FloatVector sigmoidExactVec(FloatVector x) {
+        return FloatVector.broadcast(x.species(), 1f)
+                .div(x.neg().lanewise(VectorOperators.EXP).add(1f));
     }
 
     /** Vectorized tanh(x) via the njuffa minimax rational above. Shared by SiLU and GELU. */

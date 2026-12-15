@@ -186,6 +186,22 @@
             </configuration>
           </execution>
           <execution>
+            <!-- -Djinfer.exactSigmoid: the vector sigmoid / SiLU / SwiGLU at 1/(1+e^-x) (Vector API EXP). -->
+            <id>exact-sigmoid</id>
+            <goals>
+              <goal>test</goal>
+            </goals>
+            <configuration>
+              <argLine>@{argLine} ${jinfer.jvm.flags} -Djinfer.vector.jit=fast -Djinfer.exactSigmoid=true</argLine>
+              <reportsDirectory>${project.build.directory}/surefire-reports/exact-sigmoid</reportsDirectory>
+              <includes>
+                <include>**/ExactSigmoidTest.java</include>
+                <include>**/OpsContractTest.java</include>
+                <include>**/GatedDeltaNetTest.java</include>
+              </includes>
+            </configuration>
+          </execution>
+          <execution>
             <!-- Narrowest Vector API species (NEON width): lane-count assumptions and tails, recurrences included. -->
             <id>vector-128</id>
             <goals>
