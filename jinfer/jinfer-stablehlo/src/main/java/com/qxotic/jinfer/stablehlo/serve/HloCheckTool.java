@@ -277,7 +277,10 @@ public final class HloCheckTool {
         List<float[]> java = new ArrayList<>();
         List<float[]> hlo = new ArrayList<>();
         boolean speculative = true;
+        RssSampler rss = new RssSampler();
+        rss.start();
         try (Arena arena = Arena.ofShared()) {
+            rss.phase("java");
             Loaded loaded = load(gguf, arena, tokenizer, media > 0 ? mmproj : null, mtp);
             if (media > 0 && mmproj == null) {
                 loaded = withMediaStandIn(loaded);
@@ -330,7 +333,9 @@ public final class HloCheckTool {
                     batches.size(),
                     encoded.length,
                     (t1 - t0) / 1e9);
+            out.println("  " + rss.end());
             if (!backend.equals("none")) {
+                rss.phase(backend);
                 HloLanguageModel<HloPackages.PackagedConfiguration> m =
                         HloPackages.open(pkgDir, gguf, mtp, backend, arena);
                 long t2 = System.nanoTime();
@@ -352,6 +357,7 @@ public final class HloCheckTool {
                         m.runner().compileSummary(),
                         batches.size(),
                         (t3 - t2) / 1e9);
+                out.println("  " + rss.end());
                 if (speculate > 0) {
                     int[] greedy = new int[steps];
                     for (int i = 0; i < steps; i++) {
@@ -392,6 +398,8 @@ public final class HloCheckTool {
                     out.println("wrote " + write.resolve(backend + "-logits.f32"));
                 }
             }
+        } finally {
+            rss.stopSampling();
         }
         boolean ok = speculative;
         if (!hlo.isEmpty()) {

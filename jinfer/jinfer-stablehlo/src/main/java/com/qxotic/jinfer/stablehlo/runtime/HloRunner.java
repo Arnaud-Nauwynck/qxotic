@@ -80,6 +80,12 @@ public abstract class HloRunner implements AutoCloseable {
     @FunctionalInterface
     public interface WeightSource {
         MemorySegment load(Slot slot, Arena arena);
+
+        /**
+         * Called once the backend holds its own copy of {@code data} ({@link #load}'s result for
+         * {@code slot}): e.g. to drop the pages of a mapped file. Nothing by default.
+         */
+        default void bound(Slot slot, MemorySegment data) {}
     }
 
     protected final ExportedModel model;
@@ -206,7 +212,8 @@ public abstract class HloRunner implements AutoCloseable {
     /**
      * Binds every weight: {@code source} is asked for one slot at a time and its arena is closed
      * once the backend holds the data, so at most one host weight is alive (beyond what the backend
-     * keeps).
+     * keeps). Every backend copies the data: it may be released once {@link #bindWeight} returns
+     * ({@link WeightSource#bound}).
      */
     public final synchronized void bindWeights(WeightSource source) {
         List<Slot> slots = manifest.weights();
@@ -219,6 +226,7 @@ public abstract class HloRunner implements AutoCloseable {
                             s.name() + ": " + data.byteSize() + " bytes for " + s.type().mlir());
                 }
                 bindWeight(i, s, data);
+                source.bound(s, data);
             }
         }
     }
