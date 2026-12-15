@@ -261,6 +261,42 @@ class HloPackagesTest {
     }
 
     /**
+     * {@link HloPackages#open} maps the GGUF only while it binds the weights (every runner copies
+     * them): once it returns, the file is no longer mapped, and the model still runs.
+     */
+    @Test
+    void unmapsTheGgufOnceBound() throws Exception {
+        Path maps = Path.of("/proc/self/maps");
+        assumeTrue(Files.isReadable(maps), "no /proc/self/maps");
+        Path pkgDir;
+        try (Arena arena = Arena.ofShared()) {
+            Llama java = (Llama) Models.load(file, arena, Map.of(), tokenizer).model();
+            Gguf g = Gguf.of(file, arena);
+            pkgDir =
+                    HloPackages.exportOrRead(
+                                    java, g.gguf(), g.tensors(), SETTINGS, dir.resolve("p"))
+                            .dir();
+        }
+        Path only = Files.copy(file, dir.resolve("opened-only.gguf")); // mapped by open alone
+        try (Arena arena = Arena.ofShared()) {
+            HloLanguageModel<HloPackages.PackagedConfiguration> model =
+                    HloPackages.open(pkgDir, only, "interpreter", arena);
+            String name = only.getFileName().toString();
+            assertTrue(
+                    Files.readAllLines(maps).stream().noneMatch(l -> l.endsWith(name)),
+                    "the GGUF is still mapped after open");
+            try (ContextState s = model.newState(CONTEXT, 16)) {
+                ingest(model, s, Batch.prefill(new int[] {3, 1, 4}));
+                float[] l = logits(model, s);
+                assertEquals(model.configuration().vocabularySize(), l.length);
+                for (float v : l) {
+                    assertTrue(Float.isFinite(v));
+                }
+            }
+        }
+    }
+
+    /**
      * An {@code Arena.ofAuto()} load (what JinferBench passes): the runner closes with the arena,
      * so the model must keep the arena reachable, or a GC closes the runner under a live model.
      */

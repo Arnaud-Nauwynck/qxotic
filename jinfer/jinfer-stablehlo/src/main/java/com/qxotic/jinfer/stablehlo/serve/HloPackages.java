@@ -6,6 +6,7 @@ import com.qxotic.jinfer.LanguageModel;
 import com.qxotic.jinfer.kernels.ModelLoader;
 import com.qxotic.jinfer.kernels.Raw;
 import com.qxotic.jinfer.stablehlo.program.ExportedModel;
+import com.qxotic.jinfer.stablehlo.program.ProgramManifest;
 import com.qxotic.jinfer.stablehlo.program.ProgramPackage;
 import com.qxotic.jinfer.stablehlo.runtime.GgufWeights;
 import com.qxotic.jinfer.stablehlo.runtime.HloRunner;
@@ -199,7 +200,13 @@ public final class HloPackages {
      */
     public static HloLanguageModel<PackagedConfiguration> model(
             ProgramPackage pkg, Map<String, MemoryView<MemorySegment>> tensors, HloRunner runner) {
-        runner.bindWeights(GgufWeights.of(tensors, pkg.weightFallbacks()));
+        bind(runner, pkg, tensors, false);
+        return packaged(pkg, runner);
+    }
+
+    /** The language model of {@code pkg} on {@code runner}, whose weights are bound. */
+    private static HloLanguageModel<PackagedConfiguration> packaged(
+            ProgramPackage pkg, HloRunner runner) {
         return new HloLanguageModel<>(
                 new PackagedConfiguration(pkg.vocabularySize(), pkg.maxContextLength()),
                 pkg.model(),
@@ -208,9 +215,53 @@ public final class HloPackages {
     }
 
     /**
+     * Binds the weights of {@code pkg} from {@code tensors} to {@code runner}; with {@code unload},
+     * the pages of each weight's GGUF tensor are dropped ({@link MemorySegment#unload}) as soon as
+     * the runner holds its copy, so the mapped file and the backend's copies are not both resident
+     * until the bind ends. Only for a mapping of our own: other readers would fault the pages in
+     * again.
+     */
+    private static void bind(
+            HloRunner runner,
+            ProgramPackage pkg,
+            Map<String, MemoryView<MemorySegment>> tensors,
+            boolean unload) {
+        HloRunner.WeightSource source = GgufWeights.of(tensors, pkg.weightFallbacks());
+        if (!unload) {
+            runner.bindWeights(source);
+            return;
+        }
+        runner.bindWeights(
+                new HloRunner.WeightSource() {
+                    @Override
+                    public MemorySegment load(ProgramManifest.Slot slot, Arena arena) {
+                        return source.load(slot, arena);
+                    }
+
+                    @Override
+                    public void bound(ProgramManifest.Slot slot, MemorySegment data) {
+                        MemoryView<MemorySegment> v = tensors.get(slot.name());
+                        if (v == null) {
+                            v = tensors.get(pkg.weightFallbacks().get(slot.name()));
+                        }
+                        // the mapping itself: what GgufWeights hands over is re-addressed
+                        MemorySegment mapped = v.memory().base();
+                        long bytes = v.shape().size() * v.dataType().byteSize();
+                        if (mapped.isMapped()) {
+                            mapped.asSlice(v.byteOffset(), bytes).unload();
+                        }
+                    }
+                });
+    }
+
+    /**
      * Opens the package in {@code dir} on {@code backend} ({@code xla}, {@code iree}, {@code
-     * interpreter}) with the weights of the GGUF file {@code gguf}, mapped for {@code arena}'s
-     * lifetime; the runner is closed with {@code arena}.
+     * interpreter}) with the weights of the GGUF file {@code gguf}; the runner is closed with
+     * {@code arena}. The GGUF is mapped only while the weights are bound: every runner copies them
+     * ({@link HloRunner#bindWeights}), so the mapping is closed before this returns and its pages
+     * leave the process's RSS (36.5 GB of {@code RssFile} on a 35B Q4_K_M otherwise). During the
+     * bind, each mapped weight's pages are dropped once copied, so the peak is not the file plus
+     * the copies either.
      */
     public static HloLanguageModel<PackagedConfiguration> open(
             Path dir, Path gguf, String backend, Arena arena) throws IOException {
@@ -234,23 +285,28 @@ public final class HloPackages {
                             + ": the package's draft block reads the model's mtp-*.gguf sidecar:"
                             + " pass it");
         }
-        Map<String, MemoryView<MemorySegment>> tensors;
-        String arch;
-        try (FileChannel channel = FileChannel.open(gguf, StandardOpenOption.READ)) {
-            GGUF g = ModelLoader.readGguf(channel, gguf.getFileName().toString());
-            arch = g.getString("general.architecture");
-            tensors = ModelLoader.loadTensors(channel, g, arena);
-        }
-        if (readsSidecar) {
-            tensors = HloExports.withSidecar(arch, tensors, sidecarTensors(mtp, arena));
-        }
         HloRunner runner = HloModelProvider.open(backend, pkg.model(), dir);
         try {
-            HloLanguageModel<PackagedConfiguration> m = model(pkg, tensors, runner);
+            HloLanguageModel<PackagedConfiguration> m;
+            // the mapping lives only for the bind: unmapped when this arena closes
+            try (Arena mapping = Arena.ofShared()) {
+                Map<String, MemoryView<MemorySegment>> tensors;
+                String arch;
+                try (FileChannel channel = FileChannel.open(gguf, StandardOpenOption.READ)) {
+                    GGUF g = ModelLoader.readGguf(channel, gguf.getFileName().toString());
+                    arch = g.getString("general.architecture");
+                    tensors = ModelLoader.loadTensors(channel, g, mapping);
+                }
+                if (readsSidecar) {
+                    tensors = HloExports.withSidecar(arch, tensors, sidecarTensors(mtp, mapping));
+                }
+                bind(runner, pkg, tensors, true);
+                m = packaged(pkg, runner);
+            }
             MemorySegment.NULL.reinterpret(arena, ignored -> runner.close());
             m.keepAlive(arena); // the runner closes with it: see keepAlive
             return m;
-        } catch (RuntimeException | Error e) {
+        } catch (IOException | RuntimeException | Error e) {
             runner.close();
             throw e;
         }
