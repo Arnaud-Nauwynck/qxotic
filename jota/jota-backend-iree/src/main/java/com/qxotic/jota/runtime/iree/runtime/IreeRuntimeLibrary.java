@@ -25,9 +25,10 @@ public final class IreeRuntimeLibrary {
 
     /**
      * The newest {@code jota_iree_rt_abi_version()} this binding knows. A library of ABI 1 still
-     * loads, without {@link #supportsImport()}.
+     * loads, without {@link #supportsImport()}; one of ABI 2, without {@link
+     * #supportsStatistics()}.
      */
-    public static final int SHIM_ABI_VERSION = 2;
+    public static final int SHIM_ABI_VERSION = 3;
 
     private static final Map<Path, IreeRuntimeLibrary> OPENED = new ConcurrentHashMap<>();
 
@@ -61,6 +62,15 @@ public final class IreeRuntimeLibrary {
 
     /** ABI 2, null before: {@code jota_iree_rt_call_push_buffer_view}. */
     final MethodHandle callPushBufferView;
+
+    /** ABI 3, null before: {@code jota_iree_rt_device_statistics}. */
+    final MethodHandle deviceStatistics;
+
+    /** ABI 3, null before: {@code jota_iree_rt_device_read}. */
+    final MethodHandle deviceRead;
+
+    /** ABI 3, null before: {@code jota_iree_rt_buffer_view_upload}. */
+    final MethodHandle bufferViewUpload;
 
     private final int abi;
 
@@ -169,6 +179,27 @@ public final class IreeRuntimeLibrary {
             bufferViewImport = null;
             callPushBufferView = null;
         }
+        deviceStatistics =
+                abi >= 3
+                        ? bind.apply(
+                                "jota_iree_rt_device_statistics",
+                                FunctionDescriptor.ofVoid(ADDRESS, ADDRESS))
+                        : null;
+        deviceRead =
+                abi >= 3
+                        ? bind.apply(
+                                "jota_iree_rt_device_read",
+                                FunctionDescriptor.of(
+                                        ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG))
+                        : null;
+        bufferViewUpload =
+                abi >= 3
+                        ? bind.apply(
+                                "jota_iree_rt_buffer_view_upload",
+                                FunctionDescriptor.of(
+                                        ADDRESS, ADDRESS, ADDRESS, JAVA_LONG, JAVA_INT, ADDRESS,
+                                        JAVA_LONG, ADDRESS))
+                        : null;
         if (abi < 1 || abi > SHIM_ABI_VERSION) {
             throw new IreeRuntimeException(
                     path
@@ -213,6 +244,19 @@ public final class IreeRuntimeLibrary {
      */
     public boolean supportsImport() {
         return abi >= 2;
+    }
+
+    /** Whether {@link IreeDevice#statistics()} is available: shim ABI 3 or later. */
+    public boolean supportsStatistics() {
+        return abi >= 3;
+    }
+
+    /**
+     * Whether call outputs can stay on the device ({@link IreeModule#call(String, List, List, int)}
+     * keeping some, {@link DeviceTensor#read}, {@link IreeDevice#upload}): shim ABI 3 or later.
+     */
+    public boolean supportsResidentOutputs() {
+        return abi >= 3;
     }
 
     /** Throws for a non-OK {@code iree_status_t} (a non-null pointer), consuming it. */

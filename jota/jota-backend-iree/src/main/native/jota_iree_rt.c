@@ -5,12 +5,14 @@
 // take or return small structs by value (FFM can call those too, but pointer forms keep the
 // binding simple and independent of struct-passing ABI details).
 
+#include <string.h>
+
 #include "iree/async/util/proactor_pool.h"
 #include "iree/runtime/api.h"
 
 // Version of this shim's helper ABI, bumped on any change below. 2: buffer_view_import and
 // call_push_buffer_view (1 plus symbols: a binding for 1 still works).
-int jota_iree_rt_abi_version(void) { return 2; }
+int jota_iree_rt_abi_version(void) { return 3; }
 
 // iree_status_t is a pointer; formats it into a heap string the caller frees with
 // jota_iree_rt_free. Consumes (frees) the status. Returns NULL for OK.
@@ -208,4 +210,53 @@ iree_status_t jota_iree_rt_buffer_view_read(iree_runtime_session_t* session,
   return iree_hal_device_transfer_d2h(
       iree_runtime_session_device(session), iree_hal_buffer_view_buffer(view), 0, target,
       length, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT, iree_infinite_timeout());
+}
+
+// ABI 3. The device allocator's statistics, in bytes: out[0..5] = host peak, host allocated,
+// host freed, device peak, device allocated, device freed (cumulative since the device was
+// created; live = allocated - freed). All zero when IREE was built without statistics.
+void jota_iree_rt_device_statistics(iree_hal_device_t* device, int64_t* out) {
+  iree_hal_allocator_statistics_t s;
+  memset(&s, 0, sizeof(s));
+  iree_hal_allocator_query_statistics(iree_hal_device_allocator(device), &s);
+  out[0] = (int64_t)s.host_bytes_peak;
+  out[1] = (int64_t)s.host_bytes_allocated;
+  out[2] = (int64_t)s.host_bytes_freed;
+  out[3] = (int64_t)s.device_bytes_peak;
+  out[4] = (int64_t)s.device_bytes_allocated;
+  out[5] = (int64_t)s.device_bytes_freed;
+}
+
+// ABI 3. Copies the whole buffer view to host memory on |device| (blocking device-to-host
+// transfer); unlike jota_iree_rt_buffer_view_read it needs no session, so a view kept past its
+// call (a resident output) can be read while any session lives or after.
+iree_status_t jota_iree_rt_device_read(iree_hal_device_t* device, iree_hal_buffer_view_t* view,
+                                       void* target, iree_device_size_t length) {
+  return iree_hal_device_transfer_d2h(device, iree_hal_buffer_view_buffer(view), 0, target,
+                                      length, IREE_HAL_TRANSFER_BUFFER_FLAG_DEFAULT,
+                                      iree_infinite_timeout());
+}
+
+// ABI 3. Copies a dense row-major host buffer into a new device buffer view that IREE owns; the
+// caller owns the returned reference (iree_hal_buffer_view_release). Unlike an import, the host
+// memory may be freed as soon as this returns, even if a call later returns the view as is.
+iree_status_t jota_iree_rt_buffer_view_upload(iree_hal_device_t* device, const int64_t* shape,
+                                              iree_host_size_t rank, uint32_t element_type,
+                                              const void* data, iree_host_size_t byte_length,
+                                              iree_hal_buffer_view_t** out_view) {
+  *out_view = NULL;
+  iree_hal_dim_t dims[16];
+  if (rank > IREE_ARRAYSIZE(dims)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "rank %zu > 16", (size_t)rank);
+  }
+  for (iree_host_size_t i = 0; i < rank; ++i) dims[i] = (iree_hal_dim_t)shape[i];
+  iree_hal_buffer_params_t params = {
+      .type = IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL,
+      .access = IREE_HAL_MEMORY_ACCESS_ALL,
+      .usage = IREE_HAL_BUFFER_USAGE_DEFAULT,
+  };
+  return iree_hal_buffer_view_allocate_buffer_copy(
+      device, iree_hal_device_allocator(device), rank, dims,
+      (iree_hal_element_type_t)element_type, IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, params,
+      iree_make_const_byte_span(data, byte_length), out_view);
 }

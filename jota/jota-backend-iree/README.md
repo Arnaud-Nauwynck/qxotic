@@ -9,9 +9,11 @@ Status (phase A of the plan, host memory):
   The shared jota-tensor / jota-memory suites pass on it (`-Piree`: 776 tests, 0 failures, 41 skipped by the testkit's own "panama-only" assumptions).
 - `IreeGraphExecutor.execute(TIRGraph, inputs, outputDomain)`: export → compile (cached in memory and as `.vmfb` files on disk) → load → copy inputs in (strided views gathered to row-major) → call `module.main` → outputs as row-major host views;
 - `IreeCompiler`: StableHLO text, MLIR bytecode or VHLO in, `.vmfb` bytes out, with diagnostics;
-- `IreeDevice` / `IreeModule`: runtime instance + HAL device (`local-task`, `local-sync`), module sessions, calls on dense host tensors.
+- `IreeDevice` / `IreeModule`: runtime instance + HAL device (`local-task`, `local-sync`), module sessions, calls on dense host tensors;
+- `DeviceTensor`: a buffer view kept on the device between calls, passed as a call's leading `resident` inputs without a copy: host memory bound once (`IreeDevice.importHost`, shim ABI 2), a copy IREE owns (`IreeDevice.upload`, ABI 3), or a call output kept instead of read (`IreeModule.call(function, resident, inputs, read)`, ABI 3; `DeviceTensor.read` copies it out).
+  jinfer-stablehlo's `IreeHloRunner` keeps the weights and the recurrent state this way.
 
-Not there yet: device-resident memory (every step copies in and out), whole-graph compilation (jota's scheduler hands over one kernel step at a time), GPU drivers.
+Not there yet: device-resident memory for the jota `iree` device (every kernel step copies in and out), whole-graph compilation (jota's scheduler hands over one kernel step at a time), GPU drivers.
 
 ## Getting the compiler
 
@@ -29,6 +31,8 @@ Build it from the **same IREE revision as the compiler** (`ireeCompilerGetRevisi
 ```bash
 git clone https://github.com/iree-org/iree && git -C iree checkout <compiler revision>
 git -C iree submodule update --init --depth 1 third_party/flatcc
+# recommended for long-running programs at 5332c682 (see "TLSF slab growth" below):
+git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-tlsf-pool-scan-slabs.patch
 ```
 
 With Maven, which also packages the library in the jar under `META-INF/native/<os>/<arch>/` (it is then found without any setting, extracted once to the jota cache):
@@ -82,6 +86,12 @@ Compiled modules are cached under `<KernelCachePaths.versionRoot()>/iree/<hash>.
 - **f64 math on CPU.** IREE's default `llvm-cpu` output is a libc-free embedded ELF: f64 `cos`, `log`, ... have no built-in approximation and fail to link (`undefined symbol: cos`). The configured flags add `--iree-llvmcpu-link-embedded=false` (a system shared library, resolving them from the process's libm).
 - **IREE bug: `reduce(convert(splat constant))`** returns one element instead of the sum (3.14, any target). `TirToStableHlo` folds the `convert` of a splat constant into a constant, so IREE never sees the pattern; details and reproducer in `_arnaud/DRAFT-iree-bug-reduce-convert-splat.md`.
 - **f64 / i64.** IREE demotes f64 to f32 by default; the configured flags turn demotion of f64 and i64 off, since jota's data types are part of the program's meaning.
+- **Shim ABI.** `jota_iree_rt_abi_version()` is checked on load; the binding accepts 1 to 3 and turns off what an older library lacks (`IreeRuntimeLibrary.supportsImport()`: 2, `supportsStatistics()` / `supportsResidentOutputs()`: 3).
+  Rebuild `src/main/native` after pulling a change to `jota_iree_rt.c`.
+- **TLSF slab growth (IREE bug, 5332c682).** On `local-task`, `queue_alloca` transients come from the device's default TLSF pool of 64 MiB slabs, not the HAL allocator (so `IreeDevice.statistics()` does not see them).
+  A request tries only the last freed-into slab and a 4-entry ring of recent ones, then appends a slab; a slab freed while out of the ring is never searched again, and trimming never returns slabs.
+  A program with many transients per call then grows by about a slab per call (Qwen4-35B decode: +64 MiB a call).
+  `src/main/native/patches/iree-5332c682-tlsf-pool-scan-slabs.patch` scans every committed slab before growing (35B: flat at 42 slabs); `local-sync` does not pool and is not affected.
 - **Proactor pool.** Since IREE 3.14, HAL devices need an async proactor pool in their create params; `jota_iree_rt_device_create` creates one, as `iree_runtime_instance_try_create_default_device` does.
 
 ## Tests

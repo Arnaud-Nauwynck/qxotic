@@ -58,6 +58,52 @@ public final class IreeDevice implements AutoCloseable {
     }
 
     /**
+     * The device allocator's byte counters, cumulative since the device was created. Buffers
+     * imported with {@link #importHost} are not counted: only memory the allocator obtained.
+     */
+    public record Statistics(
+            long hostPeak,
+            long hostAllocated,
+            long hostFreed,
+            long devicePeak,
+            long deviceAllocated,
+            long deviceFreed) {
+
+        /** Bytes allocated and not yet freed, host plus device. */
+        public long live() {
+            return hostAllocated - hostFreed + deviceAllocated - deviceFreed;
+        }
+    }
+
+    /**
+     * This device's allocator statistics.
+     *
+     * @throws UnsupportedOperationException if the library is older than shim ABI 3
+     */
+    public synchronized Statistics statistics() {
+        if (!lib.supportsStatistics()) {
+            throw new UnsupportedOperationException(
+                    "allocator statistics need shim ABI 3, "
+                            + lib.path()
+                            + " has "
+                            + lib.abiVersion());
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(JAVA_LONG, 6);
+            lib.deviceStatistics.invokeExact(device, out);
+            return new Statistics(
+                    out.getAtIndex(JAVA_LONG, 0),
+                    out.getAtIndex(JAVA_LONG, 1),
+                    out.getAtIndex(JAVA_LONG, 2),
+                    out.getAtIndex(JAVA_LONG, 3),
+                    out.getAtIndex(JAVA_LONG, 4),
+                    out.getAtIndex(JAVA_LONG, 5));
+        } catch (Throwable t) {
+            throw new IreeRuntimeException("IREE allocator statistics", t);
+        }
+    }
+
+    /**
      * Loads a compiled {@code .vmfb} into a new session on this device. The bytes are copied into
      * native memory kept alive until the returned module is closed.
      */
@@ -99,6 +145,48 @@ public final class IreeDevice implements AutoCloseable {
      *
      * @throws UnsupportedOperationException if the runtime library predates shim ABI 2
      */
+    /**
+     * Copies {@code tensor} into a new device buffer that IREE owns (shim ABI 3): unlike {@link
+     * #importHost}, the host memory may be reused or freed at once, even if a call later returns
+     * the buffer as one of its outputs.
+     */
+    public synchronized DeviceTensor upload(HostTensor tensor) {
+        ensureOpen();
+        if (!lib.supportsResidentOutputs()) {
+            throw new UnsupportedOperationException(
+                    lib.path() + " has shim ABI " + lib.abiVersion() + ", upload needs 3");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment data = tensor.data();
+            if (!data.isNative()) {
+                data = arena.allocate(Math.max(1, data.byteSize()), 64).copyFrom(data);
+            }
+            MemorySegment out = arena.allocate(ADDRESS);
+            lib.check(
+                    (MemorySegment)
+                            lib.bufferViewUpload.invokeExact(
+                                    device,
+                                    arena.allocateFrom(JAVA_LONG, tensor.shape()),
+                                    (long) tensor.shape().length,
+                                    tensor.elementType(),
+                                    data,
+                                    tensor.data().byteSize(),
+                                    out),
+                    "IREE buffer upload");
+            return new DeviceTensor(
+                    this,
+                    null,
+                    tensor.elementType(),
+                    tensor.shape(),
+                    tensor.data().byteSize(),
+                    out.get(ADDRESS, 0));
+        } catch (IreeRuntimeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IreeRuntimeException("IREE buffer upload", t);
+        }
+    }
+
     public synchronized DeviceTensor importHost(HostTensor tensor) {
         ensureOpen();
         if (!lib.supportsImport()) {
@@ -149,7 +237,21 @@ public final class IreeDevice implements AutoCloseable {
             String function,
             List<DeviceTensor> resident,
             List<HostTensor> inputs) {
+        return call(session, function, resident, inputs, Integer.MAX_VALUE).read();
+    }
+
+    /** The first {@code read} outputs are copied to the host, the rest kept on this device. */
+    synchronized IreeModule.Outputs call(
+            MemorySegment session,
+            String function,
+            List<DeviceTensor> resident,
+            List<HostTensor> inputs,
+            int read) {
         ensureOpen();
+        if (read < Integer.MAX_VALUE && !lib.supportsResidentOutputs()) {
+            throw new UnsupportedOperationException(
+                    lib.path() + " has shim ABI " + lib.abiVersion() + ", kept outputs need 3");
+        }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment out = arena.allocate(ADDRESS);
             lib.check(
@@ -190,19 +292,31 @@ public final class IreeDevice implements AutoCloseable {
                         (MemorySegment) lib.callInvoke.invokeExact(call),
                         "IREE invoke '" + function + "'");
                 long count = (long) lib.callOutputCount.invokeExact(call);
-                var outputs = new ArrayList<HostTensor>((int) count);
-                for (long k = 0; k < count; k++) {
-                    lib.check(
-                            (MemorySegment) lib.callPopOutput.invokeExact(call, out),
-                            "IREE output " + k + " of '" + function + "'");
-                    MemorySegment view = out.get(ADDRESS, 0);
-                    try {
-                        outputs.add(read(session, view));
-                    } finally {
-                        lib.bufferViewRelease.invokeExact(view);
+                var outputs = new ArrayList<HostTensor>((int) Math.min(count, read));
+                var kept = new ArrayList<DeviceTensor>((int) Math.max(0, count - read));
+                try {
+                    for (long k = 0; k < count; k++) {
+                        lib.check(
+                                (MemorySegment) lib.callPopOutput.invokeExact(call, out),
+                                "IREE output " + k + " of '" + function + "'");
+                        MemorySegment view = out.get(ADDRESS, 0);
+                        if (k >= read) {
+                            kept.add(keep(view));
+                            continue;
+                        }
+                        try {
+                            outputs.add(read(session, view));
+                        } finally {
+                            lib.bufferViewRelease.invokeExact(view);
+                        }
                     }
+                } catch (Throwable t) {
+                    for (DeviceTensor d : kept) {
+                        d.close();
+                    }
+                    throw t;
                 }
-                return outputs;
+                return new IreeModule.Outputs(outputs, kept);
             } finally {
                 lib.callRelease.invokeExact(call);
             }
@@ -210,6 +324,46 @@ public final class IreeDevice implements AutoCloseable {
             throw e;
         } catch (Throwable t) {
             throw new IreeRuntimeException("IREE call '" + function + "'", t);
+        }
+    }
+
+    /** Wraps an output view this call owns (released if wrapping fails). */
+    private DeviceTensor keep(MemorySegment view) throws Throwable {
+        try {
+            int rank = (int) (long) lib.bufferViewRank.invokeExact(view);
+            long[] shape = new long[rank];
+            for (int i = 0; i < rank; i++) {
+                shape[i] = (long) lib.bufferViewDim.invokeExact(view, (long) i);
+            }
+            int elementType = (int) lib.bufferViewElementType.invokeExact(view);
+            long bytes = (long) lib.bufferViewByteLength.invokeExact(view);
+            return new DeviceTensor(this, null, elementType, shape, bytes, view);
+        } catch (Throwable t) {
+            lib.bufferViewRelease.invokeExact(view);
+            throw t;
+        }
+    }
+
+    /** Copies {@code tensor} into {@code target} ({@code tensor.byteSize()} bytes, native). */
+    synchronized void read(DeviceTensor tensor, MemorySegment target) {
+        ensureOpen();
+        if (!lib.supportsResidentOutputs()) {
+            throw new UnsupportedOperationException(
+                    lib.path() + " has shim ABI " + lib.abiVersion() + ", device read needs 3");
+        }
+        if (tensor.device() != this) {
+            throw new IllegalArgumentException("tensor belongs to another device");
+        }
+        try {
+            lib.check(
+                    (MemorySegment)
+                            lib.deviceRead.invokeExact(
+                                    device, tensor.view(), target, tensor.byteSize()),
+                    "IREE device read");
+        } catch (IreeRuntimeException | IllegalStateException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IreeRuntimeException("IREE device read", t);
         }
     }
 

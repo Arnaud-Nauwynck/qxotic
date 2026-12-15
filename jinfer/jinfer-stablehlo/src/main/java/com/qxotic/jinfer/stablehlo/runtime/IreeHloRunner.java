@@ -44,7 +44,16 @@ import java.util.Map;
  * <p>Weights are copied once into a 64-byte-aligned host arena and, with a runtime library of shim
  * ABI 2 or later, bound to the device without a copy ({@link IreeDevice#importHost}): a call then
  * passes them as is. An older library copies every weight to a new device buffer on each call
- * (Qwen4-35B: 38 GB per call). State and inputs still cross host ↔ device on every call.
+ * (Qwen4-35B: 38 GB per call).
+ *
+ * <p>With shim ABI 3 or later the state stays on the device too: a call's state outputs are kept as
+ * device buffer views and passed to the next call as they are, and its first output is read
+ * straight into the caller's arena; host memory is touched only to start a state (zeros, {@link
+ * #setState}: copied into buffers IREE owns, since a call may return a state input as is) and to
+ * read it ({@link #stateBytes}, {@link #state}). Before, every call copied the whole state in and
+ * read it back out into a new {@link Arena#ofAuto()} segment, and dead copies piled up until a GC
+ * (Qwen4-35B: ~0.17 GB per call, qxotic-ajj). Only the entry's own inputs (tokens, positions) are
+ * copied per call.
  */
 public final class IreeHloRunner extends HloRunner {
 
@@ -58,7 +67,11 @@ public final class IreeHloRunner extends HloRunner {
     /** The weights bound to the device, or null without import support. */
     private final DeviceTensor[] resident;
 
+    /** Whether the state lives on the device ({@link #deviceState}) rather than {@link #state}. */
+    private final boolean residentState;
+
     private List<HostTensor> state = new ArrayList<>();
+    private List<DeviceTensor> deviceState = new ArrayList<>();
     private final Map<String, Object> description = new LinkedHashMap<>();
 
     /** Compiles {@code model} with the flags of {@code config} and loads it on its driver. */
@@ -99,8 +112,11 @@ public final class IreeHloRunner extends HloRunner {
         this.module = device.load(vmfb);
         this.prefix = model.program().name().orElse("module") + ".";
         this.weights = new HostTensor[manifest.weights().size()];
+        this.allocatorStatistics = lib.supportsStatistics();
         this.resident = lib.supportsImport() ? new DeviceTensor[weights.length] : null;
+        this.residentState = resident != null && lib.supportsResidentOutputs();
         description.put("weights_resident", resident != null);
+        description.put("state_resident", residentState);
         start();
     }
 
@@ -198,17 +214,42 @@ public final class IreeHloRunner extends HloRunner {
 
     @Override
     protected void resetState() {
+        if (residentState) {
+            List<DeviceTensor> bound = new ArrayList<>();
+            try {
+                for (Slot s : manifest.state()) {
+                    try (Arena arena = Arena.ofConfined()) {
+                        bound.add(device.upload(zeros(s, arena)));
+                    }
+                }
+            } catch (RuntimeException e) {
+                close(bound);
+                throw e;
+            }
+            close(deviceState);
+            deviceState = bound;
+            return;
+        }
         List<HostTensor> zeros = new ArrayList<>();
         for (Slot s : manifest.state()) {
-            long bytes = HostData.byteSize(s.type());
-            MemorySegment data = Arena.ofAuto().allocate(Math.max(1, bytes), 64).asSlice(0, bytes);
-            zeros.add(new HostTensor(elementType(s.type().elementType()), s.type().dims(), data));
+            zeros.add(zeros(s, Arena.ofAuto()));
         }
         state = zeros;
     }
 
+    private static HostTensor zeros(Slot s, Arena arena) {
+        long bytes = HostData.byteSize(s.type());
+        MemorySegment data = arena.allocate(Math.max(1, bytes), 64).asSlice(0, bytes);
+        return new HostTensor(elementType(s.type().elementType()), s.type().dims(), data);
+    }
+
     @Override
     protected Object detachState() {
+        if (residentState) {
+            List<DeviceTensor> s = deviceState;
+            deviceState = new ArrayList<>();
+            return s;
+        }
         List<HostTensor> s = state;
         state = new ArrayList<>();
         return s;
@@ -217,12 +258,26 @@ public final class IreeHloRunner extends HloRunner {
     @Override
     @SuppressWarnings("unchecked")
     protected void attachState(Object s) {
-        state = (List<HostTensor>) s;
+        if (residentState) {
+            deviceState = (List<DeviceTensor>) s;
+        } else {
+            state = (List<HostTensor>) s;
+        }
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     protected void releaseState(Object s) {
-        // heap / auto arenas: garbage collected
+        if (residentState && s != null) {
+            close((List<DeviceTensor>) s);
+        }
+        // host state: heap / auto arenas, garbage collected
+    }
+
+    private static void close(List<DeviceTensor> tensors) {
+        for (DeviceTensor t : tensors) {
+            t.close();
+        }
     }
 
     @Override
@@ -240,14 +295,40 @@ public final class IreeHloRunner extends HloRunner {
                 args.add(weights[i]);
             }
         }
-        args.addAll(state);
+        if (residentState) {
+            bound.addAll(deviceState);
+        } else {
+            args.addAll(state);
+        }
         {
             for (HostArgument a : inputs) {
                 args.add(
                         new HostTensor(
                                 elementType(a.type().elementType()), a.type().dims(), a.data()));
             }
+            long start = STATISTICS ? System.nanoTime() : 0;
+            if (residentState) {
+                IreeModule.Outputs out = module.call(prefix + entry.function(), bound, args, 0);
+                List<DeviceTensor> kept = out.kept();
+                MemorySegment first;
+                try {
+                    first = kept.get(0).read(arena).data();
+                } catch (RuntimeException e) {
+                    close(kept);
+                    throw e;
+                }
+                kept.get(0).close();
+                close(deviceState);
+                deviceState = new ArrayList<>(kept.subList(1, kept.size()));
+                if (STATISTICS) {
+                    logStatistics(entry.function(), System.nanoTime() - start);
+                }
+                return first;
+            }
             List<HostTensor> out = module.call(prefix + entry.function(), bound, args);
+            if (STATISTICS) {
+                logStatistics(entry.function(), System.nanoTime() - start);
+            }
             state = new ArrayList<>(out.subList(1, out.size()));
             MemorySegment first = out.get(0).data();
             return arena.allocate(Math.max(1, first.byteSize()), 64)
@@ -256,8 +337,51 @@ public final class IreeHloRunner extends HloRunner {
         }
     }
 
+    /**
+     * {@code -Djinfer.iree.statistics=true}: one stderr line per call with the IREE allocator's
+     * live and peak bytes and the process's anonymous RSS, to tell memory the allocator holds from
+     * memory held elsewhere (shim ABI 3; ignored before).
+     */
+    private static final boolean STATISTICS = Boolean.getBoolean("jinfer.iree.statistics");
+
+    private final boolean allocatorStatistics;
+    private int calls;
+
+    private void logStatistics(String function, long nanos) {
+        calls++;
+        String allocator = "n/a";
+        if (allocatorStatistics) {
+            IreeDevice.Statistics s = device.statistics();
+            allocator =
+                    String.format(
+                            "live %.3f GiB host-peak %.3f GiB device-peak %.3f GiB",
+                            s.live() / GIB, s.hostPeak() / GIB, s.devicePeak() / GIB);
+        }
+        System.err.printf(
+                "[iree-stats] call %d %s %.3f s allocator %s rss-anon %.3f GiB%n",
+                calls, function, nanos / 1e9, allocator, rssAnon() / GIB);
+    }
+
+    private static final double GIB = 1L << 30;
+
+    private static long rssAnon() {
+        try {
+            for (String line : Files.readAllLines(Path.of("/proc/self/status"))) {
+                if (line.startsWith("RssAnon:")) {
+                    return 1024 * Long.parseLong(line.replaceAll("[^0-9]", ""));
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // not Linux: report 0
+        }
+        return 0;
+    }
+
     @Override
     protected MemorySegment stateBytes(int index, Arena arena) {
+        if (residentState) {
+            return deviceState.get(index).read(arena).data();
+        }
         MemorySegment data = state.get(index).data();
         return arena.allocate(Math.max(1, data.byteSize()), 64)
                 .asSlice(0, data.byteSize())
@@ -266,19 +390,35 @@ public final class IreeHloRunner extends HloRunner {
 
     @Override
     protected void setState(int index, Slot slot, MemorySegment data) {
+        int type = elementType(slot.type().elementType());
+        if (residentState) {
+            // upload copies before it returns: data stays the caller's
+            DeviceTensor t = device.upload(new HostTensor(type, slot.type().dims(), data));
+            deviceState.set(index, t).close();
+            return;
+        }
         MemorySegment copy =
                 Arena.ofAuto()
                         .allocate(Math.max(1, data.byteSize()), 64)
                         .asSlice(0, data.byteSize())
                         .copyFrom(data);
-        state.set(
-                index,
-                new HostTensor(elementType(slot.type().elementType()), slot.type().dims(), copy));
+        state.set(index, new HostTensor(type, slot.type().dims(), copy));
     }
 
     @Override
     public List<float[]> state() {
         List<float[]> out = new ArrayList<>();
+        if (residentState) {
+            for (int i = 0; i < deviceState.size(); i++) {
+                try (Arena arena = Arena.ofConfined()) {
+                    out.add(
+                            HostData.toFloats(
+                                    manifest.state().get(i).type().elementType(),
+                                    deviceState.get(i).read(arena).data()));
+                }
+            }
+            return out;
+        }
         for (int i = 0; i < state.size(); i++) {
             out.add(
                     HostData.toFloats(
@@ -289,6 +429,8 @@ public final class IreeHloRunner extends HloRunner {
 
     @Override
     protected void closeBackend() {
+        close(deviceState);
+        deviceState = new ArrayList<>();
         module.close();
         if (resident != null) {
             for (DeviceTensor r : resident) {
