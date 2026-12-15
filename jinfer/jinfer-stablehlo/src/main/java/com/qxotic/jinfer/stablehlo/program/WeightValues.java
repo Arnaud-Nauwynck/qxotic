@@ -114,6 +114,16 @@ public final class WeightValues {
                 }
                 return last;
             }
+
+            @Override
+            public Value stored() {
+                return WeightValues.this.stored(name);
+            }
+
+            @Override
+            public Value decode(HloBuilder bb, Value storedRows) {
+                return Quant.dequant(bb, format.apply(name), storedRows);
+            }
         };
     }
 

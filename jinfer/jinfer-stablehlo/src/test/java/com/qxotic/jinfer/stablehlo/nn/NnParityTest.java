@@ -838,4 +838,52 @@ class NnParityTest {
             assertClose(expected, actual, 1e-5, 1e-4);
         }
     }
+
+    /**
+     * {@code Moe.Impl.LOOP} against the dense form where every expert gets more routes than {@code
+     * Moe.LOOP_TILE}: 12 rows top 3 of 4 experts, 9 routes per expert on average, so an expert
+     * spans several tiles and most end in a partial one; one tile a step, and several (the last
+     * step reading past the last tile).
+     */
+    @Test
+    void expertLoopSplitsAnExpertIntoTiles() {
+        int rows = 12, dim = 16, experts = 4, k = 3, fe = 12;
+        Random r = new Random(17);
+        float[] x = random(r, rows * dim, 1f);
+        float[] router = random(r, experts * dim, 0.5f);
+        float[] gate = random(r, experts * fe * dim, 0.25f);
+        float[] up = random(r, experts * fe * dim, 0.25f);
+        float[] down = random(r, experts * dim * fe, 0.3f);
+        int[] groups = {0, 1, 2, 5};
+        float[][] out = new float[groups.length][];
+        int saved = Moe.LOOP_GROUP;
+        for (int i = 0; i < groups.length; i++) {
+            Moe.LOOP_GROUP = Math.max(1, groups[i]);
+            Moe.Impl impl = groups[i] == 0 ? Moe.Impl.DENSE : Moe.Impl.LOOP;
+            HloModule m = new HloModule();
+            HloFunction f = m.function("main");
+            Value xv = f.arg("x", f32t(rows, dim));
+            Value rv = f.arg("router", f32t(experts, dim));
+            Value gv = f.arg("gate", f32t(experts, fe, dim));
+            Value uv = f.arg("up", f32t(experts, fe, dim));
+            Value dv = f.arg("down", f32t(experts, dim, fe));
+            HloBuilder b = f.body();
+            f.returns(Moe.experts(b, impl, xv, Moe.route(b, xv, rv, k), gv, uv, dv));
+            out[i] =
+                    toFloats(
+                            Hlo.run(
+                                            checked(m),
+                                            "main",
+                                            f32(x, rows, dim),
+                                            f32(router, experts, dim),
+                                            f32(gate, experts, fe, dim),
+                                            f32(up, experts, fe, dim),
+                                            f32(down, experts, dim, fe))
+                                    .get(0));
+        }
+        Moe.LOOP_GROUP = saved;
+        for (int i = 1; i < groups.length; i++) {
+            assertClose(out[0], out[i], 1e-5, 1e-4);
+        }
+    }
 }

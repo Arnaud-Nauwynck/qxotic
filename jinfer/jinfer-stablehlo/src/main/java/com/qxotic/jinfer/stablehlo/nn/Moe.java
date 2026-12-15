@@ -3,7 +3,10 @@ package com.qxotic.jinfer.stablehlo.nn;
 import com.qxotic.jinfer.stablehlo.build.HloBuilder;
 import com.qxotic.jota.stablehlo.ir.Value;
 import com.qxotic.jota.stablehlo.type.FloatType;
+import com.qxotic.jota.stablehlo.type.IntegerType;
 import com.qxotic.jota.stablehlo.type.TensorType;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.UnaryOperator;
 
 /**
@@ -12,7 +15,7 @@ import java.util.function.UnaryOperator;
  * up, {@code Activations.siluMultiplyRows}, {@code MatMul.gemm} down).
  *
  * <p>Expert weights are stacked as in GGUF: {@code gate, up [E, Fe, D]}, {@code down [E, D, Fe]}.
- * Two equivalent forms of the expert step:
+ * Three equivalent forms of the expert step:
  *
  * <ul>
  *   <li>{@link Impl#GATHER}: gathers the {@code K} selected expert matrices of every row ({@code
@@ -20,11 +23,14 @@ import java.util.function.UnaryOperator;
  *   <li>{@link Impl#DENSE}: runs every expert on every row and combines with a {@code [T, E]}
  *       weight matrix that is zero outside the top-k ({@code E} matrices read, {@code T·E} FFNs).
  *       It decodes every expert once per call, so it wins as soon as the gather would decode more
- *       than about half of them ({@link Impl#AUTO}: {@code 2·T·K > E}).
+ *       than about half of them.
+ *   <li>{@link Impl#LOOP}: a loop over the selected experts, each decoded alone and run on its rows
+ *       only (about {@code min(T·K, E)} matrices read, {@code T·K} FFNs). {@link Impl#AUTO} picks
+ *       it in place of the dense form ({@code 2·T·K > E}).
  * </ul>
  *
- * The kernel sums the experts of a row in expert order, these forms in route order (gather) or as
- * one contraction (dense): results agree up to float rounding.
+ * The kernel sums the experts of a row in expert order, these forms in route order (gather, loop)
+ * or as one contraction (dense): results agree up to float rounding.
  *
  * <p>The expert weights are {@link Experts}: the gather form asks only for the selected experts
  * ({@link Experts#take}), so a quantized stack is gathered in its stored form and only those
@@ -39,20 +45,43 @@ public final class Moe {
         GATHER,
         DENSE,
         /**
-         * {@link #GATHER} when {@code 2·T·K ≤ E}, else {@link #DENSE}. The gather's cost grows with
-         * {@code T·K} (one expert decoded per route), the dense form's barely with {@code T} (every
-         * expert decoded once). One prefill call on jaxlib (raw weights, 12-08, after the dense
-         * dots took the weights first), the forms cross at {@code T·K ≈ 0.57E} (gpt-oss-20b, 32
-         * experts top 4), {@code 0.75E} (Mellum, 64 top 8), {@code 0.76E} (Nemotron-3-Nano, 128 top
-         * 6) and {@code 0.68E} (Qwen3.5-35B-A3B, 256 top 8): e.g. Qwen3.5 at {@code T·K = E/4} 8.1
-         * s gather against 20.3 s dense, at {@code T·K = E} 28.7 s against 19.4 s. XLA through the
-         * bazel-built PJRT plugin (the Java backend's) gives the same times within ~5%; IREE
-         * (llvm-cpu) is slower in both forms and crosses a little later, at {@code T·K ≈
-         * 0.73–0.92E}, so the rule picks the faster form on all three in the 48 cases measured (4
-         * models, {@code T} = 8, 32, 64, 128).
+         * A loop over the routes sorted by expert, in tiles of at most {@value #LOOP_TILE} routes
+         * of one expert: each step decodes that expert alone (its f32 copy stays in cache) and runs
+         * it on the tile's rows. About {@code min(T·K, E)} expert decodes and {@code T·K} expert
+         * FFNs, the work of the kernel, where the dense form writes {@code E} f32 experts to memory
+         * and runs every expert on every row. Needs stacks that can be decoded inside a loop
+         * ({@link Experts#stored}) and no biases.
+         */
+        LOOP,
+        /**
+         * {@link #GATHER} when {@code 2·T·K ≤ E}, else {@link #LOOP} (or {@link #DENSE}). The
+         * gather's cost grows with {@code T·K} (one expert decoded per route), the dense form's
+         * barely with {@code T} (every expert decoded once). One prefill call on jaxlib (raw
+         * weights, 12-08, after the dense dots took the weights first), the forms cross at {@code
+         * T·K ≈ 0.57E} (gpt-oss-20b, 32 experts top 4), {@code 0.75E} (Mellum, 64 top 8), {@code
+         * 0.76E} (Nemotron-3-Nano, 128 top 6) and {@code 0.68E} (Qwen3.5-35B-A3B, 256 top 8): e.g.
+         * Qwen3.5 at {@code T·K = E/4} 8.1 s gather against 20.3 s dense, at {@code T·K = E} 28.7 s
+         * against 19.4 s. XLA through the bazel-built PJRT plugin (the Java backend's) gives the
+         * same times within ~5%; IREE (llvm-cpu) is slower in both forms and crosses a little
+         * later, at {@code T·K ≈ 0.73–0.92E}, so the rule picks the faster form on all three in the
+         * 48 cases measured (4 models, {@code T} = 8, 32, 64, 128).
+         *
+         * <p>Past the crossing it now picks {@link #LOOP} when the stacks allow it (else {@link
+         * #DENSE}): Qwen4-35B-A3B Q4_K_M (256 experts top 8) {@code prefill_32} on XLA CPU (bazel
+         * plugin, 8 cores, 12-15) 20.0 s dense against 7.5 s looped, decode unchanged (gather).
          */
         AUTO
     }
+
+    /** Rows per step of {@link Impl#LOOP}: one expert's routes, at most this many at a time. */
+    public static final int LOOP_TILE = 4;
+
+    /**
+     * Tiles per step of {@link Impl#LOOP} (tests change it). Qwen4-35B {@code prefill_32} on XLA
+     * CPU (12-15): 1 tile 7.5 s, 2 tiles 7.4 s, 4 tiles 8.4 s, 8 tiles 8.5 s a call: the step is
+     * bound by the experts' decode, which several tiles do not speed up.
+     */
+    static int LOOP_GROUP = 1;
 
     /**
      * The top-k routes of every row: {@code weights [T, K]} f32 (sum 1), {@code experts [T, K]}
@@ -71,6 +100,23 @@ public final class Moe {
 
         /** Every expert, {@code [E, ...]}. */
         Value all();
+
+        /**
+         * The stack in its stored form ({@code [E, ...]}, e.g. quantized blocks), for {@link
+         * Impl#LOOP} to carry into its loop and {@link #decode} there; {@code null} when it has
+         * none (a {@link #map}ped stack, whose map builds on the outer builder).
+         */
+        default Value stored() {
+            return null;
+        }
+
+        /**
+         * {@code storedRows}, rows of {@link #stored} (gathered there), as f32, built with {@code
+         * b} (e.g. a loop body's builder).
+         */
+        default Value decode(HloBuilder b, Value storedRows) {
+            throw new UnsupportedOperationException("no stored form");
+        }
 
         /** The experts at {@code indices [N]} i32, {@code [N, ...]}. */
         Value take(Value indices);
@@ -115,6 +161,16 @@ public final class Moe {
                 @Override
                 public Value take(Value indices) {
                     return b.take(stacked, indices);
+                }
+
+                @Override
+                public Value stored() {
+                    return stacked;
+                }
+
+                @Override
+                public Value decode(HloBuilder bb, Value storedRows) {
+                    return f32(bb, storedRows);
                 }
             };
         }
@@ -426,7 +482,17 @@ public final class Moe {
         long[] rd = HloBuilder.dims(r.experts());
         long rows = xd[0], dim = xd[1], k = rd[1], experts = up.count();
         if (impl == Impl.AUTO) {
-            impl = 2 * rows * k <= experts ? Impl.GATHER : Impl.DENSE;
+            impl =
+                    2 * rows * k <= experts
+                            ? Impl.GATHER
+                            : loopable(gate, up, down, biases) ? Impl.LOOP : Impl.DENSE;
+        }
+        if (impl == Impl.LOOP) {
+            if (!loopable(gate, up, down, biases)) {
+                throw new IllegalArgumentException(
+                        "Moe.Impl.LOOP needs stored expert stacks and no biases");
+            }
+            return looped(b, x, r, gate, up, down, rows, k, act, LOOP_GROUP);
         }
         return impl == Impl.GATHER
                 ? gathered(b, x, r, gate, up, down, rows, dim, k, act, biases)
@@ -440,6 +506,13 @@ public final class Moe {
                         experts,
                         act,
                         biases);
+    }
+
+    private static boolean loopable(Experts gate, Experts up, Experts down, Biases biases) {
+        return biases == null
+                && up.stored() != null
+                && down.stored() != null
+                && (gate == null || gate.stored() != null);
     }
 
     private static Value gathered(
@@ -490,6 +563,172 @@ public final class Moe {
                 batch,
                 new long[] {1},
                 new long[] {1});
+    }
+
+    /**
+     * {@link Impl#LOOP}. The {@code N = T·K} routes are sorted by expert (stable: by row within an
+     * expert); a route starts a tile when its rank among its expert's routes is a multiple of
+     * {@link #LOOP_TILE}; the tile starts are compacted (sort) and the loop runs over them, {@code
+     * group} tiles a step. A step reads the tiles' experts, decodes them, gathers the tiles' rows
+     * of {@code x} (a tile shorter than {@link #LOOP_TILE}, or past the last tile, has weight 0
+     * there) and adds the weighted outputs to their rows. The weights are the dots' left operands,
+     * contracted on their last axis (see {@link #dense}).
+     */
+    private static Value looped(
+            HloBuilder b,
+            Value x,
+            Routing r,
+            Experts gate,
+            Experts up,
+            Experts down,
+            long rows,
+            long k,
+            Gated act,
+            int group) {
+        long n = rows * k;
+        int tile = LOOP_TILE;
+        IntegerType i32 = IntegerType.I32;
+        Value e = b.convert(b.reshape(r.experts(), n), i32);
+        Value t = b.reshape(b.iota(i32, 0, rows, k), n);
+        List<Value> sorted = b.sortAscending(e, t, b.reshape(r.weights(), n));
+        Value se = sorted.get(0), st = sorted.get(1), sw = sorted.get(2);
+        // rank of route i among its expert's routes: i − #{j : se[j] < se[i]}
+        long[] nn = {n, n};
+        Value before =
+                b.compare(
+                        HloBuilder.Cmp.LT,
+                        b.broadcastInDim(se, new long[] {1}, nn),
+                        b.broadcastInDim(se, new long[] {0}, nn));
+        Value runStart = b.reduceSum(ones(b, before), 1);
+        Value index = b.iota(i32, 0, n);
+        Value starts =
+                b.compare(
+                        HloBuilder.Cmp.EQ,
+                        b.remainder(
+                                b.sub(index, runStart), b.constant(TensorType.of(i32, n), tile)),
+                        b.constant(TensorType.of(i32, n), 0));
+        Value tiles = b.reduceSum(ones(b, starts), 0);
+        // tile starts first, in order, then n (an empty tile); group more so a step can read past
+        Value tileStart =
+                b.concatenate(
+                        0,
+                        b.sortAscending(
+                                        b.select(
+                                                starts,
+                                                index,
+                                                b.constant(TensorType.of(i32, n), n)))
+                                .get(0),
+                        b.constant(TensorType.of(i32, group), n));
+        Value tileEnd =
+                b.concatenate(
+                        0,
+                        b.sliceAxis(tileStart, 0, 1, n + group),
+                        b.constant(TensorType.of(i32, 1), n));
+        // padded so the last tile's rows stay in range
+        Value rowsPadded = b.concatenate(0, st, b.constant(TensorType.of(i32, tile), 0));
+        Value weightsPadded =
+                b.concatenate(
+                        0, sw, b.constant(HloBuilder.type(sw).withShape(new long[] {tile}), 0));
+        List<Value> init =
+                new ArrayList<>(
+                        List.of(
+                                b.scalar(i32, 0),
+                                tiles,
+                                tileStart,
+                                tileEnd,
+                                se,
+                                rowsPadded,
+                                weightsPadded,
+                                x,
+                                b.splatLike(x, 0),
+                                up.stored(),
+                                down.stored()));
+        if (gate != null) {
+            init.add(gate.stored());
+        }
+        List<Value> result =
+                b.whileLoop(
+                        init,
+                        c -> c.b().compare(HloBuilder.Cmp.LT, c.arg(0), c.arg(1)),
+                        c -> {
+                            HloBuilder bb = c.b();
+                            Value j = c.arg(0);
+                            long[] gr = {group, tile};
+                            Value s = bb.dynamicSlice(c.arg(2), List.of(j), group); // [G]
+                            Value end = bb.dynamicSlice(c.arg(3), List.of(j), group);
+                            Value expert = bb.take(c.arg(4), s); // past n: clamped, weight 0
+                            Value at =
+                                    bb.reshape(
+                                            bb.add(
+                                                    bb.broadcastInDim(s, new long[] {0}, gr),
+                                                    bb.iota(i32, 1, gr)),
+                                            group * tile);
+                            Value tileRows = bb.take(c.arg(5), at); // [G·R]
+                            Value w = bb.take(c.arg(6), at);
+                            Value valid =
+                                    bb.compare(
+                                            HloBuilder.Cmp.LT,
+                                            bb.iota(i32, 1, gr),
+                                            bb.broadcastInDim(bb.sub(end, s), new long[] {0}, gr));
+                            Value xv = c.arg(7);
+                            long[] xd = HloBuilder.dims(xv);
+                            Value xr = bb.reshape(bb.take(xv, tileRows), group, tile, xd[1]);
+                            Value u = expertDot(bb, up.decode(bb, bb.take(c.arg(9), expert)), xr);
+                            Value g =
+                                    gate == null
+                                            ? null
+                                            : expertDot(
+                                                    bb,
+                                                    gate.decode(bb, bb.take(c.arg(11), expert)),
+                                                    xr);
+                            Value h = act.apply(bb, g, u); // [G, Fe, R]
+                            // [G, D, Fe] · [G, Fe, R] → [G, D, R]
+                            Value o =
+                                    bb.dotGeneral(
+                                            down.decode(bb, bb.take(c.arg(10), expert)),
+                                            h,
+                                            new long[] {0},
+                                            new long[] {0},
+                                            new long[] {2},
+                                            new long[] {1});
+                            long[] grt = {group, tile, xd[0]};
+                            Value hit =
+                                    bb.and(
+                                            bb.compare(
+                                                    HloBuilder.Cmp.EQ,
+                                                    bb.broadcastInDim(
+                                                            bb.reshape(tileRows, gr),
+                                                            new long[] {0, 1},
+                                                            grt),
+                                                    bb.iota(i32, 2, grt)),
+                                            bb.broadcastInDim(valid, new long[] {0, 1}, grt));
+                            Value wb = bb.broadcastInDim(bb.reshape(w, gr), new long[] {0, 1}, grt);
+                            Value combine = bb.select(hit, wb, bb.splatLike(wb, 0)); // [G, R, T]
+                            Value delta =
+                                    bb.dotGeneral(
+                                            combine,
+                                            o,
+                                            new long[0],
+                                            new long[0],
+                                            new long[] {0, 1},
+                                            new long[] {0, 2}); // [T, D]
+                            List<Value> next = new ArrayList<>(c.args());
+                            next.set(0, bb.add(j, bb.scalar(i32, group)));
+                            next.set(8, bb.add(c.arg(8), delta));
+                            return next;
+                        });
+        return result.get(8);
+    }
+
+    /** 1 where {@code p}, else 0, as i32. */
+    private static Value ones(HloBuilder b, Value p) {
+        TensorType t = TensorType.of(IntegerType.I32, HloBuilder.dims(p));
+        return b.select(p, b.constant(t, 1), b.constant(t, 0));
+    }
+
+    /** {@code w · aᵀ} per expert: {@code w [G, F, D]}, {@code a [G, R, D]} → {@code [G, F, R]}. */
+    private static Value expertDot(HloBuilder b, Value w, Value a) {
+        return b.dotGeneral(w, a, new long[] {0}, new long[] {0}, new long[] {2}, new long[] {2});
     }
 
     private static Value dense(
