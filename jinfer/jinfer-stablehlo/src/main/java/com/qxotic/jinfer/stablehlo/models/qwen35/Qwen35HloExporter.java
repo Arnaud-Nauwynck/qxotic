@@ -607,15 +607,13 @@ public final class Qwen35HloExporter {
         if (c.expertSharedFeedForwardLength() == 0) {
             return y;
         }
-        return b.add(
-                y,
-                Moe.sharedExpert(
-                        b,
-                        h,
-                        wv.get(p + "ffn_gate_shexp.weight"),
-                        wv.get(p + "ffn_up_shexp.weight"),
-                        wv.get(p + "ffn_down_shexp.weight"),
-                        wv.get(p + "ffn_gate_inp_shexp.weight")));
+        // As in Qwen4: the shared expert's projections go through WeightValues.linear, tiled at
+        // decode, and never `x · Wᵀ` on a whole decoded weight, which XLA CPU transposes per call.
+        // No Hadamard fold here: a Prism rotation is refused for MoE checkpoints.
+        Value g = wv.linear(p + "ffn_gate_shexp.weight", h);
+        Value u = wv.linear(p + "ffn_up_shexp.weight", h);
+        Value ys = wv.linear(p + "ffn_down_shexp.weight", b.mul(b.silu(g), u));
+        return b.add(y, Moe.gateShared(b, h, ys, wv.get(p + "ffn_gate_inp_shexp.weight")));
     }
 
     private Value attention(
