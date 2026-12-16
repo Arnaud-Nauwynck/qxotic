@@ -32,15 +32,18 @@ import org.junit.jupiter.api.Test;
  * prefill_32} layer reads about that many experts per projection), each step a product with {@code
  * x [R, 2048]}. Forms ({@code -Dbench.only=dot,alone,fused}): decode then dot (the loop's), the
  * decode reduced to a sum, and decode + products fused in one variadic reduce (slower: XLA CPU
- * re-decodes per row). {@code BENCH_F} sets the expert's rows, {@code BENCH_FORMATS} the formats. A decode-only form behind a barrier
- * is not shown: XLA compiles that loop as one single-threaded "small call", which misleads.
+ * re-decodes per row). {@code BENCH_F} sets the expert's rows, {@code BENCH_FORMATS} the formats. A
+ * decode-only form behind a barrier is not shown: XLA compiles that loop as one single-threaded
+ * "small call", which misleads.
  */
 class ExpertStepXlaBench {
 
     private static final int E = 256, D = 2048, STEPS = 165, RUNS = 10;
     private static final int F = Integer.parseInt(System.getenv().getOrDefault("BENCH_F", "512"));
 
-    /** {@code BENCH_FORMATS} (comma-separated {@link Quant.Format} names), Q4_K and Q6_K by default. */
+    /**
+     * {@code BENCH_FORMATS} (comma-separated {@link Quant.Format} names), Q4_K and Q6_K by default.
+     */
     private static final Quant.Format[] FORMATS =
             java.util.Arrays.stream(
                             System.getenv().getOrDefault("BENCH_FORMATS", "Q4_K,Q6_K").split(","))

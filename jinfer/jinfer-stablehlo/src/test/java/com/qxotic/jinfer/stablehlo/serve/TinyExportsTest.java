@@ -69,6 +69,7 @@ import org.junit.jupiter.api.io.TempDir;
 class TinyExportsTest {
 
     private static final int CONTEXT = 64;
+
     /**
      * Entry rows. 16 is past {@code WeightValues.TILED_MAX_ROWS}: the smaller entries read the tiny
      * models' f32 matrices in place, so only that entry decodes through the ordering barriers that
