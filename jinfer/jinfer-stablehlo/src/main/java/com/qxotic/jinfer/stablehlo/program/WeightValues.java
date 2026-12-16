@@ -100,8 +100,8 @@ public final class WeightValues {
      * weight was already decoded for another use). On XLA CPU the dot does not take the decode as
      * its operand: the whole f32 weight is written and read back, a matrix-vector product costing
      * 6× the f32 one (Q4_K 9216×2560: 23.0 ms; f32 3.8 ms); decoding 32 rows at a time keeps each
-     * tile in cache, 7.1 ms ({@code QuantXlaBench}). An f32 matrix is read in place, as {@code (W
-     * · xᵀ)ᵀ}.
+     * tile in cache, 7.1 ms ({@code QuantXlaBench}). An f32 matrix is read in place, as {@code (W ·
+     * xᵀ)ᵀ}.
      */
     private Value tiled(String name, Value x) {
         long[] xd = HloBuilder.dims(x);
