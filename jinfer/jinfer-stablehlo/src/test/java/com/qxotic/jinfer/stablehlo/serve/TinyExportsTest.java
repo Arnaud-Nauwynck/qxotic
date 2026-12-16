@@ -69,7 +69,12 @@ import org.junit.jupiter.api.io.TempDir;
 class TinyExportsTest {
 
     private static final int CONTEXT = 64;
-    private static final int[] ROWS = {1, 8};
+    /**
+     * Entry rows. 16 is past {@code WeightValues.TILED_MAX_ROWS}: the smaller entries read the tiny
+     * models' f32 matrices in place, so only that entry decodes through the ordering barriers that
+     * {@link #everyProgramOrdersItsWeightDecodes} counts.
+     */
+    private static final int[] ROWS = {1, 8, 16};
 
     /** The committed hashes, relative to the module directory. */
     static final Path GOLDEN =
@@ -150,11 +155,11 @@ class TinyExportsTest {
         for (Path pkg : packages(dir)) {
             String text = Files.readString(pkg.resolve(ProgramPackage.PROGRAM_TEXT));
             long n = ordering.matcher(text).results().count();
-            if (n < 20) {
+            if (n < 10) { // one decoding entry (16 rows); tiny-qwen3 has 2 layers × 7 matrices
                 few.add(pkg.getFileName() + ": " + n);
             }
         }
-        assertTrue(few.isEmpty(), "programs with fewer than 20 ordering barriers: " + few);
+        assertTrue(few.isEmpty(), "programs with fewer than 10 ordering barriers: " + few);
     }
 
     /**

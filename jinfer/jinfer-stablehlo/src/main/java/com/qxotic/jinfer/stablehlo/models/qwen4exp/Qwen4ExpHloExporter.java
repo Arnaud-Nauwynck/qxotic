@@ -908,15 +908,12 @@ public final class Qwen4ExpHloExporter {
                         wv.experts(p + "ffn_gate_exps.weight"),
                         wv.experts(p + "ffn_up_exps.weight"),
                         wv.experts(p + "ffn_down_exps.weight"));
-        return b.add(
-                y,
-                Moe.sharedExpert(
-                        b,
-                        h,
-                        wv.get(p + "ffn_gate_shexp.weight"),
-                        wv.get(p + "ffn_up_shexp.weight"),
-                        wv.get(p + "ffn_down_shexp.weight"),
-                        wv.get(p + "ffn_gate_inp_shexp.weight")));
+        // The shared expert's projections go through WeightValues.linear: tiled at decode, and
+        // never `x · Wᵀ` on a whole decoded weight, which XLA CPU transposes on every call.
+        Value g = wv.linear(p + "ffn_gate_shexp.weight", h);
+        Value u = wv.linear(p + "ffn_up_shexp.weight", h);
+        Value ys = wv.linear(p + "ffn_down_shexp.weight", b.mul(b.silu(g), u));
+        return b.add(y, Moe.gateShared(b, h, ys, wv.get(p + "ffn_gate_inp_shexp.weight")));
     }
 
     private Value attention(
