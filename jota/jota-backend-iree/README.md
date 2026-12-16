@@ -92,6 +92,8 @@ Compiled modules are cached under `<KernelCachePaths.versionRoot()>/iree/<hash>.
   A request tries only the last freed-into slab and a 4-entry ring of recent ones, then appends a slab; a slab freed while out of the ring is never searched again, and trimming never returns slabs.
   A program with many transients per call then grows by about a slab per call (Qwen4-35B decode: +64 MiB a call).
   `src/main/native/patches/iree-5332c682-tlsf-pool-scan-slabs.patch` scans every committed slab before growing (35B: flat at 42 slabs); `local-sync` does not pool and is not affected.
+  `src/main/native/patches/iree-tlsf-slab-stranding-repro.py` reproduces it with the stock pip runtime (no custom build): two 40 + 24 MiB transients in a `stablehlo.while` grow RssAnon by 64 MiB a call per loop iteration on `local-task`, flat on `local-sync`.
+  Not yet reported upstream; rerun the reproducer when moving to a new IREE revision and drop the patch once it stays flat.
 - **Proactor pool.** Since IREE 3.14, HAL devices need an async proactor pool in their create params; `jota_iree_rt_device_create` creates one, as `iree_runtime_instance_try_create_default_device` does.
 
 ## Tests
