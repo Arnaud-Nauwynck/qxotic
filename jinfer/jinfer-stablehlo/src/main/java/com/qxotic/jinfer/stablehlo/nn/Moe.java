@@ -814,7 +814,14 @@ public final class Moe {
      */
     public static Value sharedExpert(
             HloBuilder b, Value x, Value gate, Value up, Value down, Value inputGate) {
-        Value y = Ffn.swiglu(b, x, gate, up, down);
+        return gateShared(b, x, Ffn.swiglu(b, x, gate, up, down), inputGate);
+    }
+
+    /**
+     * The shared expert's output {@code y} (its swiglu, projected by the caller) scaled by {@code
+     * sigmoid(x · inputGate)}, one scalar per row of {@code x}.
+     */
+    public static Value gateShared(HloBuilder b, Value x, Value y, Value inputGate) {
         Value s =
                 b.logistic(
                         b.dotGeneral(

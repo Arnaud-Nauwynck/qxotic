@@ -100,7 +100,8 @@ public final class WeightValues {
      * weight was already decoded for another use). On XLA CPU the dot does not take the decode as
      * its operand: the whole f32 weight is written and read back, a matrix-vector product costing
      * 6× the f32 one (Q4_K 9216×2560: 23.0 ms; f32 3.8 ms); decoding 32 rows at a time keeps each
-     * tile in cache, 7.1 ms ({@code QuantXlaBench}).
+     * tile in cache, 7.1 ms ({@code QuantXlaBench}). An f32 matrix is read in place, as {@code (W
+     * · xᵀ)ᵀ}.
      */
     private Value tiled(String name, Value x) {
         long[] xd = HloBuilder.dims(x);
@@ -110,8 +111,18 @@ public final class WeightValues {
         Quant.Format f = format.apply(name);
         Value s = stored(name);
         long[] logical = Quant.logicalDims(f, s);
-        if (f == Quant.Format.F32 || logical.length != 2) {
+        if (logical.length != 2) {
             return null;
+        }
+        if (f == Quant.Format.F32) {
+            // Nothing to decode, so no frontier gate (on XLA CPU its select copies the whole
+            // weight every call), and the weight on the left: `x · Wᵀ` makes XLA CPU transpose W
+            // first (Qwen4-35B's f32 hyper-connection mixers, 8.5 MB each, 79 per token).
+            Value w = b.convert(s, HloBuilder.type(x).elementType());
+            return b.transpose(
+                    b.dotGeneral(w, x, new long[0], new long[0], new long[] {1}, new long[] {1}),
+                    1,
+                    0);
         }
         long tile = TILE_ROWS;
         while (logical[0] % tile != 0) {
