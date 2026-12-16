@@ -523,29 +523,34 @@ public final class Quant {
      * half, e)} = {@code 128h + 32k + 16·half + e} with {@code k = 2a + c} takes the low ({@code a
      * = 0}) or high nibble of {@code ql[64h + 32c + 16·half + e]} and bits {@code 2k, 2k+1} of
      * {@code qh[32h + 16·half + e]}; its scale is {@code sc[8h + 2k + half]}; v = d·sc·(q − 32).
+     *
+     * <p>Decoded over {@code [L..., nb, h, a, c, 32]} ({@code half} and {@code e} merged,
+     * contiguous in ql and qh), the scale broadcast to {@code [.., 2, 16]} and merged likewise, so
+     * the innermost loop of a fused decode runs over 32 elements: over 16, LLVM fully unrolls it
+     * before vectorizing and XLA CPU's decode stays scalar. The 2-bit fields of qh each take a
+     * constant shift, concatenated on the {@code k} axis (a shift by a broadcast {@code 4a + 2c} is
+     * scalar too). Qwen4-35B's 512 × 2048 expert on XLA CPU: decode + dot 0.90 → 0.42 ms.
      */
     private static Value q6_k(HloBuilder b, Value raw, long[] lead, Value gate) {
         long[] es = dims(lead, 2, 2, 2, 2, 16);
+        long[] e32 = dims(lead, 2, 2, 2, 32);
         int h = lead.length;
-        Value ql =
-                expand(b, b.reshape(u8(b, bytes(b, raw, 0, 128)), dims(lead, 2, 1, 2, 2, 16)), es);
+        Value ql = expand(b, b.reshape(u8(b, bytes(b, raw, 0, 128)), dims(lead, 2, 1, 2, 32)), e32);
         Value nib = nibble(b, ql, h + 1);
-        Value qh =
-                expand(
-                        b,
-                        b.reshape(u8(b, bytes(b, raw, 128, 192)), dims(lead, 2, 1, 1, 2, 16)),
-                        es);
-        Value shift =
-                b.add(
-                        b.mul(b.iota(IntegerType.I32, h + 1, es), i32(b, es, 4)),
-                        b.mul(b.iota(IntegerType.I32, h + 2, es), i32(b, es, 2)));
-        Value hi = b.and(b.shiftRightLogical(qh, shift), i32(b, es, 3));
-        Value q = b.sub(b.or(nib, b.shiftLeft(hi, i32(b, es, 4))), i32(b, es, 32));
+        long[] one = dims(lead, 2, 1, 32);
+        Value qh = b.reshape(u8(b, bytes(b, raw, 128, 192)), one);
+        Value[] parts = new Value[4];
+        for (int k = 0; k < 4; k++) {
+            parts[k] = b.and(b.shiftRightLogical(qh, i32(b, one, 2 * k)), i32(b, one, 3));
+        }
+        Value hi = b.reshape(b.concatenate(h + 1, parts), e32);
+        Value q = b.sub(b.or(nib, b.shiftLeft(hi, i32(b, e32, 4))), i32(b, e32, 32));
         Value d = f16(b, raw, 208, lead);
         Value sc = b.convert(bytes(b, raw, 192, 208), FloatType.F32);
         Value s = b.mul(expand(b, d, dims(lead, 16)), sc);
         s = perBlock(b, gate, b.reshape(s, dims(lead, 2, 2, 2, 2))).get(0);
-        return b.mul(b.convert(q, FloatType.F32), expand(b, s, es));
+        Value s32 = b.reshape(expand(b, s, es), e32);
+        return b.reshape(b.mul(b.convert(q, FloatType.F32), s32), es);
     }
 
     /** The k-quant {@code (d·sc, dmin·mn)} per sub-block, {@code [L..., nb, 4, 2]} each. */
