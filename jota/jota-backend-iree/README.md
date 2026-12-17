@@ -94,6 +94,7 @@ Compiled modules are cached under `<KernelCachePaths.versionRoot()>/iree/<hash>.
   `src/main/native/patches/iree-5332c682-tlsf-pool-scan-slabs.patch` scans every committed slab before growing (35B: flat at 42 slabs); `local-sync` does not pool and is not affected.
   `src/main/native/patches/iree-tlsf-slab-stranding-repro.py` reproduces it with the stock pip runtime (no custom build): two 40 + 24 MiB transients in a `stablehlo.while` grow RssAnon by 64 MiB a call per loop iteration on `local-task`, flat on `local-sync`.
   Not yet reported upstream; rerun the reproducer when moving to a new IREE revision and drop the patch once it stays flat.
+  Build the runtime from a clean checkout of the compiler's revision with only this patch applied, and check prefill as well as decode: a library relinked from an unrecorded scratch tree grew RssAnon by ~2.6 GiB per Qwen4-35B `prefill_32` call, while a clean 5332c682 + patch build stays flat (20 calls, 39.4 GiB; `-Djinfer.iree.statistics=true` prints RssAnon per call).
 - **Proactor pool.** Since IREE 3.14, HAL devices need an async proactor pool in their create params; `jota_iree_rt_device_create` creates one, as `iree_runtime_instance_try_create_default_device` does.
 
 ## Tests
