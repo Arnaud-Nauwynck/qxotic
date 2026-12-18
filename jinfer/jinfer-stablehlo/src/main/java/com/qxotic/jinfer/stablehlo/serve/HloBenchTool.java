@@ -18,13 +18,16 @@ import java.util.Locale;
  *
  * <pre>
  * HloBenchTool PACKAGE MODEL.gguf [--mtp MTP.gguf] [--backend xla|iree|interpreter]
- *              [--prefill N] [--decode N] [--warmup N] [--position P]
+ *              [--prefill N] [--decode N] [--warmup N] [--position P] [--fill F]
  * </pre>
  *
- * The state is not filled first: the calls jump to {@code P} ({@link HloRunner#resumeAt}) over zero
- * caches. Fine for timing dense work; selection programs (QSA) then see all-tied scores, their
- * worst case. Token ids are arbitrary (1000 + i). XLA: {@code -Djinfer.hlo.cache=none} forces a
- * compile, so {@code XLA_FLAGS=--xla_dump_to=DIR} dumps the optimized HLO and buffer assignment.
+ * By default the state is not filled: the calls jump to {@code P} ({@link HloRunner#resumeAt}) over
+ * zero caches. Fine for timing dense work, but selection programs (QSA) then see all-tied scores,
+ * their worst case (Qwen4's top-512 tie-break loop runs ~760 iterations a layer). {@code --fill F}
+ * first reads {@code F} tokens ending at {@code P} (one {@link HloRunner#forward}, timed apart), so
+ * the timed calls see caches written by distinct tokens. Token ids are arbitrary (1000 + i). XLA:
+ * {@code -Djinfer.hlo.cache=none} forces a compile, so {@code XLA_FLAGS=--xla_dump_to=DIR} dumps
+ * the optimized HLO and buffer assignment.
  */
 public final class HloBenchTool {
 
@@ -32,6 +35,7 @@ public final class HloBenchTool {
             """
             usage: HloBenchTool PACKAGE MODEL.gguf [--mtp MTP.gguf] [--backend xla|iree|interpreter]
                                 [--prefill N] [--decode N] [--warmup N] [--position P]\
+                                [--fill F]\
             """;
 
     private HloBenchTool() {}
@@ -47,7 +51,7 @@ public final class HloBenchTool {
         }
         Path pkgDir = null, gguf = null, mtp = null;
         String backend = "xla";
-        int prefill = 3, decode = 10, warmup = 1, position = -1;
+        int prefill = 3, decode = 10, warmup = 1, position = -1, fill = 0;
         try {
             for (int i = 0; i < argv.length; i++) {
                 String a = argv[i];
@@ -58,6 +62,7 @@ public final class HloBenchTool {
                     case "--decode" -> decode = Integer.parseInt(argv[++i]);
                     case "--warmup" -> warmup = Integer.parseInt(argv[++i]);
                     case "--position" -> position = Integer.parseInt(argv[++i]);
+                    case "--fill" -> fill = Integer.parseInt(argv[++i]);
                     default -> {
                         if (a.startsWith("-")) {
                             throw new IllegalArgumentException("unexpected argument " + a);
@@ -74,7 +79,7 @@ public final class HloBenchTool {
             if (pkgDir == null || gguf == null) {
                 throw new IllegalArgumentException("PACKAGE and MODEL.gguf are required");
             }
-            if (prefill < 0 || decode < 0 || warmup < 0) {
+            if (prefill < 0 || decode < 0 || warmup < 0 || fill < 0) {
                 throw new IllegalArgumentException("negative count");
             }
         } catch (IllegalArgumentException | ArrayIndexOutOfBoundsException e) {
@@ -112,13 +117,36 @@ public final class HloBenchTool {
                         start, calls, capacity);
                 return 2;
             }
-            runner.resumeAt(start);
+            if (fill > start) {
+                err.printf("--fill %d exceeds the start position %d%n", fill, start);
+                return 2;
+            }
+            int[] next = {1000};
+            if (fill > 0) {
+                rss.phase("fill");
+                runner.resumeAt(start - fill);
+                int[] tokens = new int[fill];
+                for (int j = 0; j < fill; j++) {
+                    tokens[j] = next[0]++;
+                }
+                long f0 = System.nanoTime();
+                runner.forward(tokens);
+                out.printf(
+                        Locale.ROOT,
+                        "fill: %d tokens from position %d in %.1f s%n",
+                        fill,
+                        start - fill,
+                        (System.nanoTime() - f0) / 1e9);
+                out.println("  " + rss.end());
+            } else {
+                runner.resumeAt(start);
+            }
             out.printf(
                     Locale.ROOT,
-                    "context %d, starting at position %d (zero caches)%n",
+                    "context %d, starting at position %d (%s)%n",
                     capacity,
-                    start);
-            int[] next = {1000};
+                    start,
+                    fill > 0 ? "caches filled by " + fill + " tokens" : "zero caches");
             if (prefill > 0 && rows > 1) {
                 time(out, rss, "prefill_" + rows, runner, rows, warmup, prefill, next);
             }
