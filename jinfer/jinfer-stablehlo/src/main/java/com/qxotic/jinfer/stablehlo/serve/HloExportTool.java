@@ -49,7 +49,7 @@ import java.util.stream.Stream;
  * <pre>
  * HloExportTool MODEL.gguf --out DIR [--name NAME] [--context 4096] [--prefill 32,128]
  *               [--weights f32|bf16|raw] [--draft D [--mtp MTP.gguf]] [--media 64,256]
- *               [--entries] [--force]
+ *               [--entries] [--only ENTRY[,ENTRY...]] [--force]
  *               [--mmproj MMPROJ.gguf --vision 256,1024 [--vision-weights f32|f16|bf16]]
  * </pre>
  *
@@ -64,6 +64,11 @@ import java.util.stream.Stream;
  * entry alone as {@code @main} ({@link ExportedModel#entryProgram}), for compilers that take one
  * function (PJRT, {@code iree-compile}). With {@code --mmproj} and {@code --vision}, {@code
  * DIR/NAME.vision/} holds the vision tower's package ({@link HloVision#export}).
+ *
+ * <p>{@code --only decode} keeps only the named entries ({@link ExportedModel#only}): each is the
+ * same function as in the whole export, so a backend experiment on one entry compiles a fifth of
+ * the program. Such a package's key ends with {@code +only:<entries>} and its default name with
+ * {@code .only-<entries>}, so it is never taken for the whole one.
  *
  * <p>The settings mean what the {@code jinfer.hlo.*} properties mean to {@link HloModelProvider}
  * (defaults included), but come only from the command line, so an export is reproducible. The
@@ -96,7 +101,8 @@ public final class HloExportTool {
             Path mmproj,
             int[] vision,
             String visionWeights,
-            Path mtp) {}
+            Path mtp,
+            List<String> only) {}
 
     /** What was written. */
     public record Result(Path dir, ProgramPackage pkg, Path visionDir, List<String> warnings) {}
@@ -146,7 +152,7 @@ public final class HloExportTool {
             """
             usage: HloExportTool MODEL.gguf --out DIR [--name NAME] [--context 4096]
                      [--prefill 32[,128...]] [--weights f32|bf16|raw] [--draft D [--mtp MTP.gguf]]
-                     [--media N[,N...]] [--entries] [--force]
+                     [--media N[,N...]] [--entries] [--only ENTRY[,ENTRY...]] [--force]
                      [--mmproj MMPROJ.gguf --vision N[,N...] [--vision-weights f32|f16|bf16]]\
             """;
 
@@ -157,6 +163,7 @@ public final class HloExportTool {
         int context = 4096, draft = 0;
         int[] prefill = {32}, media = {}, vision = {};
         boolean entries = false, force = false;
+        List<String> only = null;
         for (int i = 0; i < argv.length; i++) {
             String a = argv[i];
             switch (a) {
@@ -172,6 +179,12 @@ public final class HloExportTool {
                 case "--vision" -> vision = integers(value(argv, ++i, a), a);
                 case "--vision-weights" -> visionWeights = value(argv, ++i, a);
                 case "--entries" -> entries = true;
+                case "--only" -> {
+                    only = List.of(value(argv, ++i, a).split(",", -1));
+                    if (only.stream().anyMatch(String::isBlank)) {
+                        throw new UsageException("bad --only " + String.join(",", only));
+                    }
+                }
                 case "--force" -> force = true;
                 default -> {
                     if (a.startsWith("-") || model != null) {
@@ -221,7 +234,7 @@ public final class HloExportTool {
         }
         boolean byDefault = name == null;
         if (byDefault) {
-            name = defaultName(model, s);
+            name = defaultName(model, s) + (only == null ? "" : ".only-" + String.join("-", only));
         }
         if (name.isBlank() || name.contains("/") || name.startsWith(".")) {
             throw new UsageException("bad --name " + name);
@@ -237,7 +250,8 @@ public final class HloExportTool {
                 mmproj,
                 Arrays.stream(vision).distinct().sorted().toArray(),
                 visionWeights,
-                mtp);
+                mtp,
+                only);
     }
 
     /**
@@ -323,29 +337,49 @@ public final class HloExportTool {
                                 + maxContext);
             }
             ProgramPackage pkg = HloPackages.export(model, gguf, tensors, s);
+            ProgramManifest exported = pkg.model().manifest(); // before --only: names, warnings
+            if (args.only() != null) {
+                ExportedModel reduced;
+                try {
+                    reduced = pkg.model().only(args.only());
+                } catch (IllegalArgumentException e) {
+                    throw new UsageException("--only: " + e.getMessage());
+                }
+                pkg =
+                        new ProgramPackage(
+                                pkg.key() + "+only:" + String.join(",", args.only()),
+                                reduced,
+                                pkg.vocabularySize(),
+                                pkg.maxContextLength(),
+                                pkg.weightFallbacks(),
+                                pkg.checkpoints());
+            }
             long t2 = System.nanoTime();
             ProgramManifest mf = pkg.model().manifest();
-            if (s.mediaRows().length > 0 && mf.entries(EntryPoint.Kind.EMBED).isEmpty()) {
+            if (s.mediaRows().length > 0 && exported.entries(EntryPoint.Kind.EMBED).isEmpty()) {
                 warnings.add(arch + " reads no media rows: --media ignored (no embed entries)");
             }
-            if (s.draftDepth() > 0 && mf.entries(EntryPoint.Kind.DRAFT).isEmpty()) {
+            if (s.draftDepth() > 0 && exported.entries(EntryPoint.Kind.DRAFT).isEmpty()) {
                 warnings.add(arch + " has no exported draft head: --draft ignored");
             }
             String name = args.name();
             if (args.defaultName()) { // named after what was exported, not what was asked
                 name =
                         defaultName(
-                                args.model(),
-                                new HloExports.Settings(
-                                        s.contextCapacity(),
-                                        s.rowCounts(),
-                                        s.weights(),
-                                        mf.entries(EntryPoint.Kind.DRAFT).isEmpty()
-                                                ? 0
-                                                : s.draftDepth(),
-                                        mf.entries(EntryPoint.Kind.EMBED).isEmpty()
-                                                ? new int[0]
-                                                : s.mediaRows()));
+                                        args.model(),
+                                        new HloExports.Settings(
+                                                s.contextCapacity(),
+                                                s.rowCounts(),
+                                                s.weights(),
+                                                exported.entries(EntryPoint.Kind.DRAFT).isEmpty()
+                                                        ? 0
+                                                        : s.draftDepth(),
+                                                exported.entries(EntryPoint.Kind.EMBED).isEmpty()
+                                                        ? new int[0]
+                                                        : s.mediaRows()))
+                                + (args.only() == null
+                                        ? ""
+                                        : ".only-" + String.join("-", args.only()));
             }
             Path dir = args.out().resolve(name);
             Path visionDir =
