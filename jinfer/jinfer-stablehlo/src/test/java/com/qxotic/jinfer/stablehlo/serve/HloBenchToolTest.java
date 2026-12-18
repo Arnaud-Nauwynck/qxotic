@@ -69,6 +69,44 @@ class HloBenchToolTest {
         assertTrue(r.out().contains("prefill_8: 1 calls after 1 warm-up"), r.out());
         assertTrue(r.out().contains("decode: 2 calls after 1 warm-up"), r.out());
 
+        Run filled =
+                run(
+                        pkg.toString(),
+                        gguf.toString(),
+                        "--backend",
+                        "interpreter",
+                        "--prefill",
+                        "0",
+                        "--decode",
+                        "2",
+                        "--position",
+                        "20",
+                        "--fill",
+                        "12");
+        assertEquals(0, filled.status(), filled.err());
+        assertTrue(filled.out().contains("fill: 12 tokens from position 8 in"), filled.out());
+        assertTrue(
+                filled.out().contains("starting at position 20 (caches filled by 12 tokens)"),
+                filled.out());
+        assertTrue(filled.out().contains("decode: 2 calls after 1 warm-up"), filled.out());
+
+        Run overfill =
+                run(
+                        pkg.toString(),
+                        gguf.toString(),
+                        "--backend",
+                        "interpreter",
+                        "--prefill",
+                        "0",
+                        "--decode",
+                        "1",
+                        "--position",
+                        "4",
+                        "--fill",
+                        "5");
+        assertEquals(2, overfill.status());
+        assertTrue(overfill.err().contains("exceeds the start position 4"), overfill.err());
+
         Run tooFar =
                 run(
                         pkg.toString(),
@@ -90,5 +128,6 @@ class HloBenchToolTest {
         assertTrue(missing.err().contains("required"), missing.err());
         assertEquals(2, run("a", "b", "--decode", "-1").status());
         assertEquals(2, run("a", "b", "--bogus").status());
+        assertEquals(2, run("a", "b", "--fill", "-1").status());
     }
 }
