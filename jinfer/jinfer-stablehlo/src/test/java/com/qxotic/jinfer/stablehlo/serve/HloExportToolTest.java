@@ -14,6 +14,7 @@ import com.qxotic.jinfer.chat.JsonCodec;
 import com.qxotic.jinfer.chat.Models;
 import com.qxotic.jinfer.kernels.ModelLoader;
 import com.qxotic.jinfer.models.llama.Llama;
+import com.qxotic.jinfer.stablehlo.program.ProgramManifest;
 import com.qxotic.jinfer.stablehlo.program.ProgramManifest.EntryPoint;
 import com.qxotic.jinfer.stablehlo.program.ProgramPackage;
 import com.qxotic.jota.memory.MemoryView;
@@ -21,6 +22,7 @@ import com.qxotic.jota.stablehlo.ir.Program;
 import com.qxotic.jota.stablehlo.op.FuncOp;
 import com.qxotic.jota.stablehlo.portable.PortableArtifact;
 import com.qxotic.jota.stablehlo.text.MlirParser;
+import com.qxotic.jota.stablehlo.text.MlirPrinter;
 import com.qxotic.jota.stablehlo.verify.Verifier;
 import com.qxotic.toknroll.Tokenizer;
 import java.io.ByteArrayOutputStream;
@@ -167,6 +169,52 @@ class HloExportToolTest {
                 }
             }
         }
+    }
+
+    /** {@code --only decode}: one entry, the same function as in the whole export, and it runs. */
+    @Test
+    void onlyKeepsTheNamedEntriesUnchanged() throws Exception {
+        HloExportTool.Result whole = export();
+        HloExportTool.Result only = export("--only", "decode");
+        assertEquals(
+                "synthetic-llama.ctx32.p8.f32.only-decode", only.dir().getFileName().toString());
+        ProgramPackage read = ProgramPackage.read(only.dir());
+        assertEquals(whole.pkg().key() + "+only:decode", read.key());
+        ProgramManifest m = read.model().manifest();
+        assertEquals(
+                List.of("decode"), m.entryPoints().stream().map(EntryPoint::function).toList());
+        assertEquals(whole.pkg().model().manifest().weights(), m.weights());
+        assertEquals(whole.pkg().model().manifest().state(), m.state());
+        assertTrue(read.model().program().function("prefill_8").isEmpty());
+        assertEquals(
+                MlirPrinter.print(
+                        whole.pkg().model().program().function("decode").orElseThrow().operation()),
+                MlirPrinter.print(
+                        read.model().program().function("decode").orElseThrow().operation()),
+                "decode is the same function");
+        assertEquals(List.of(), Verifier.verify(read.model().program()));
+        try (Arena arena = Arena.ofShared()) {
+            Llama java = (Llama) Models.load(file, arena, Map.of(), tokenizer).model();
+            HloLanguageModel<HloPackages.PackagedConfiguration> model =
+                    HloPackages.open(only.dir(), file, "interpreter", arena);
+            try (ContextState j = java.newState(CONTEXT, 8);
+                    ContextState h = model.newState(CONTEXT, 8)) {
+                for (int t : new int[] {3, 1, 4}) { // decode entries only: one token a call
+                    ingest(java, j, Batch.step(t));
+                    ingest(model, h, Batch.step(t));
+                }
+                float[] a = logits(java, j), b = logits(model, h);
+                float max = 0;
+                for (int i = 0; i < a.length; i++) {
+                    max = Math.max(max, Math.abs(a[i] - b[i]));
+                }
+                assertTrue(max < 3e-4, "max |Δ| " + max);
+            }
+        }
+        assertThrows(HloExportTool.UsageException.class, () -> export("--only", "nope"));
+        assertThrows(
+                HloExportTool.UsageException.class,
+                () -> HloExportTool.parse("m.gguf", "--out", "x", "--only", "decode,"));
     }
 
     @Test

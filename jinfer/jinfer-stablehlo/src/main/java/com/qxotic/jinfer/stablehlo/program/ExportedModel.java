@@ -14,7 +14,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 
 /** An exported model: the StableHLO program and its {@link ProgramManifest}. */
 public record ExportedModel(Program program, ProgramManifest manifest) {
@@ -55,6 +57,53 @@ public record ExportedModel(Program program, ProgramManifest manifest) {
                         program.operation().properties(),
                         program.operation().attributes(),
                         List.of(Region.of(body))));
+    }
+
+    /**
+     * The model reduced to the entries named {@code functions}: the other public functions and
+     * their {@link ProgramManifest.EntryPoint}s dropped, the private functions, weights and state
+     * kept, so each kept entry is the same function as in the whole program (a backend compiles
+     * fewer functions; {@code iree-compile} on one entry instead of five). Shares the function
+     * bodies with {@link #program()}.
+     *
+     * @throws IllegalArgumentException if a name is not an entry of the manifest
+     */
+    public ExportedModel only(Collection<String> functions) {
+        Set<String> keep = Set.copyOf(functions);
+        List<String> known =
+                manifest.entryPoints().stream().map(ProgramManifest.EntryPoint::function).toList();
+        for (String f : keep) {
+            if (!known.contains(f)) {
+                throw new IllegalArgumentException("no entry " + f + " (entries: " + known + ")");
+            }
+        }
+        Block body = new Block();
+        for (Operation op : program.operations()) {
+            if (!op.name().equals("func.func")
+                    || isPrivate(op)
+                    || keep.contains(new FuncOp(op).symName())) {
+                body.addOperation(op);
+            }
+        }
+        Program reduced =
+                new Program(
+                        Operation.create(
+                                "builtin.module",
+                                List.of(),
+                                List.of(),
+                                program.operation().properties(),
+                                program.operation().attributes(),
+                                List.of(Region.of(body))));
+        return new ExportedModel(
+                reduced,
+                new ProgramManifest(
+                        manifest.architecture(),
+                        manifest.contextCapacity(),
+                        manifest.weights(),
+                        manifest.state(),
+                        manifest.entryPoints().stream()
+                                .filter(e -> keep.contains(e.function()))
+                                .toList()));
     }
 
     private static boolean isPrivate(Operation func) {
