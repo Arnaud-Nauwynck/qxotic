@@ -25,6 +25,7 @@ import java.lang.foreign.MemorySegment;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.Set;
@@ -248,7 +249,7 @@ public final class HloModelProvider implements ModelProvider {
                             + " media companion");
         }
         long t1 = System.nanoTime();
-        HloRunner runner = open(backend, exported, packaged.dir());
+        HloRunner runner = open(backend, exported, packaged.dir(), packaged.pkg().fusedDecode());
         long t2, t3;
         try {
             t2 = System.nanoTime();
@@ -372,6 +373,17 @@ public final class HloModelProvider implements ModelProvider {
      * package, may be null) IREE reads and writes its compiled module there.
      */
     public static HloRunner open(String backend, ExportedModel exported, Path packageDir) {
+        return open(backend, exported, packageDir, false);
+    }
+
+    /**
+     * As {@link #open(String, ExportedModel, Path)}; {@code fusedDecode} (the package is shaped for
+     * a fused decode, {@link com.qxotic.jinfer.stablehlo.program.ProgramPackage#fusedDecode()})
+     * selects the backend's fusion: IREE compiles with the mmt4d ukernels off, see {@link
+     * #fusedDecode(IreeConfig)}.
+     */
+    public static HloRunner open(
+            String backend, ExportedModel exported, Path packageDir, boolean fusedDecode) {
         return switch (backend) {
             case "xla" -> {
                 XlaConfig config = XlaConfig.fromEnvironment();
@@ -398,13 +410,27 @@ public final class HloModelProvider implements ModelProvider {
             case "iree" ->
                     new IreeHloRunner(
                             exported,
-                            IreeConfig.load(),
+                            fusedDecode ? fusedDecode(IreeConfig.load()) : IreeConfig.load(),
                             packageDir == null ? null : packageDir.resolve("iree"));
             case "interpreter" -> new InterpreterHloRunner(exported);
             default ->
                     throw new IllegalArgumentException(
                             "jinfer.hlo.backend=" + backend + ": xla, iree or interpreter");
         };
+    }
+
+    /**
+     * {@code config} for a program shaped for a fused decode: the mmt4d ukernels off on llvm-cpu
+     * ({@code --iree-llvmcpu-enable-ukernels=none}: the decode is not fused into the contraction
+     * with them on), ahead of the user's own flags, which still override it. Other targets are
+     * unchanged.
+     */
+    static IreeConfig fusedDecode(IreeConfig config) {
+        if (!config.targetDevice().equals("local")
+                || !config.targetBackends().contains("llvm-cpu")) {
+            return config;
+        }
+        return config.withFirstFlags(List.of("--iree-llvmcpu-enable-ukernels=none"));
     }
 
     /** Closes {@code runner} when {@code arena} closes (the weights' lifetime). */

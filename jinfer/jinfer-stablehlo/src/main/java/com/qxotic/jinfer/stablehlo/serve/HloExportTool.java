@@ -356,7 +356,8 @@ public final class HloExportTool {
                                 pkg.vocabularySize(),
                                 pkg.maxContextLength(),
                                 pkg.weightFallbacks(),
-                                pkg.checkpoints());
+                                pkg.checkpoints(),
+                                pkg.fusedDecode());
             }
             long t2 = System.nanoTime();
             ProgramManifest mf = pkg.model().manifest();
