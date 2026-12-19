@@ -104,13 +104,18 @@ public final class Linear {
         IntegerType i32 = IntegerType.I32;
         long[] tileDims = sd.clone();
         tileDims[0] = tileRows;
+        // The accumulator is [tiles, rows, tileRows], indexed by the tile number on its leading
+        // axis: each iteration writes one whole slice of it. IREE copies a loop-carried
+        // accumulator whole when the update is at a row offset of the output; the reshape and
+        // transpose back to [rows, out] happen once, after the loop.
+        long tiles = out / tileRows;
         List<Value> result =
                 b.whileLoop(
                         List.of(
                                 b.scalar(i32, 0),
                                 x,
                                 stored,
-                                b.constant(TensorType.of(et, rows, out), 0)),
+                                b.constant(TensorType.of(et, tiles, rows, tileRows), 0)),
                         c -> c.b().compare(HloBuilder.Cmp.LT, c.arg(0), c.b().scalar(i32, out)),
                         c -> {
                             HloBuilder bb = c.b();
@@ -138,12 +143,17 @@ public final class Linear {
                                                     new long[] {1}),
                                             1,
                                             0); // [T, tile]
+                            Value tile = bb.div(r, bb.scalar(i32, tileRows));
+                            Value slice = bb.reshape(y, 1, rows, tileRows);
                             return List.of(
                                     bb.add(r, bb.scalar(i32, tileRows)),
                                     xv,
                                     c.arg(2),
-                                    bb.dynamicUpdateSlice(c.arg(3), y, List.of(zero, r)));
+                                    bb.dynamicUpdateSlice(
+                                            c.arg(3), slice, List.of(tile, zero, zero)));
                         });
-        return result.get(3);
+        // [tiles, rows, tileRows] -> [rows, tiles, tileRows] -> [rows, out]
+        Value acc = b.transpose(result.get(3), 1, 0, 2);
+        return b.reshape(acc, rows, out);
     }
 }
