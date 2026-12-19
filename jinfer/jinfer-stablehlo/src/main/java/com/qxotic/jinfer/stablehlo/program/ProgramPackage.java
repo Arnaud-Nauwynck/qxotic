@@ -56,6 +56,11 @@ import java.util.stream.Stream;
  * order, each one {@code {"rows": slot}}, {@code {"whole": slot}}, {@code {"zeroRows": bytes}} or
  * {@code {"zeros": bytes, "checked": b, "what": text}}.
  *
+ * <p>{@code fusedDecode}: the program is shaped for a backend that fuses a weight decode into its
+ * contraction ({@code HloExports.WeightMode#RAW_FUSED}), written as {@code "fusedDecode": true}
+ * when set; absent (packages before it) is false. Such a program needs the backend's fusion on
+ * (IREE: the mmt4d ukernels off).
+ *
  * <p>Weights are not in the package: slot names are GGUF tensor names.
  */
 public record ProgramPackage(
@@ -64,7 +69,19 @@ public record ProgramPackage(
         int vocabularySize,
         int maxContextLength,
         Map<String, String> weightFallbacks,
-        Optional<KvCheckpoints> checkpoints) {
+        Optional<KvCheckpoints> checkpoints,
+        boolean fusedDecode) {
+
+    /** A package not shaped for a fused decode. */
+    public ProgramPackage(
+            String key,
+            ExportedModel model,
+            int vocabularySize,
+            int maxContextLength,
+            Map<String, String> weightFallbacks,
+            Optional<KvCheckpoints> checkpoints) {
+        this(key, model, vocabularySize, maxContextLength, weightFallbacks, checkpoints, false);
+    }
 
     /** Version of the directory layout and manifest. */
     public static final int FORMAT = 1;
@@ -178,7 +195,8 @@ public record ProgramPackage(
                 integer(m, "vocabularySize"),
                 integer(m, "maxContextLength"),
                 fallbacks,
-                checkpoints);
+                checkpoints,
+                Boolean.TRUE.equals(m.get("fusedDecode")));
     }
 
     /** Whether {@code dir} holds a complete package (its manifest is written last). */
@@ -273,6 +291,9 @@ public record ProgramPackage(
                     }
                     m.put("checkpoints", parts);
                 });
+        if (fusedDecode) {
+            m.put("fusedDecode", true);
+        }
         m.put("weights", json(mf.weights()));
         m.put("state", json(mf.state()));
         return m;

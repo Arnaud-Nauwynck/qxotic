@@ -152,9 +152,9 @@ public final class HloPackages {
                         unreadable.toString());
             }
             ExportedModel exported = HloExports.export(model, gguf, tensors, s);
-            return new Packaged(packageOf(key, model, exported), null, false); // not rewritten
+            return new Packaged(packageOf(key, model, exported, s), null, false); // not rewritten
         }
-        ProgramPackage p = packageOf(key, model, HloExports.export(model, gguf, tensors, s));
+        ProgramPackage p = packageOf(key, model, HloExports.export(model, gguf, tensors, s), s);
         if (dir != null) {
             p.write(dir);
         }
@@ -172,18 +172,22 @@ public final class HloPackages {
             Map<String, MemoryView<MemorySegment>> tensors,
             HloExports.Settings s) {
         return packageOf(
-                key(model, gguf, tensors, s), model, HloExports.export(model, gguf, tensors, s));
+                key(model, gguf, tensors, s), model, HloExports.export(model, gguf, tensors, s), s);
     }
 
     private static ProgramPackage packageOf(
-            String key, LanguageModel<?, ?, ?> model, ExportedModel exported) {
+            String key,
+            LanguageModel<?, ?, ?> model,
+            ExportedModel exported,
+            HloExports.Settings s) {
         return new ProgramPackage(
                 key,
                 exported,
                 model.configuration().vocabularySize(),
                 model.configuration().maxContextLength(),
                 HloExports.weightFallbacks(exported),
-                HloExports.checkpoints(model, exported));
+                HloExports.checkpoints(model, exported),
+                s.weights() == HloExports.WeightMode.RAW_FUSED);
     }
 
     /**
@@ -285,7 +289,7 @@ public final class HloPackages {
                             + ": the package's draft block reads the model's mtp-*.gguf sidecar:"
                             + " pass it");
         }
-        HloRunner runner = HloModelProvider.open(backend, pkg.model(), dir);
+        HloRunner runner = HloModelProvider.open(backend, pkg.model(), dir, pkg.fusedDecode());
         try {
             HloLanguageModel<PackagedConfiguration> m;
             // the mapping lives only for the bind: unmapped when this arena closes

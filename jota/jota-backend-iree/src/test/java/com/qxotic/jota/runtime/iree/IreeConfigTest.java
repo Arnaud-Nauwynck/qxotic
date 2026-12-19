@@ -69,6 +69,21 @@ class IreeConfigTest {
     }
 
     @Test
+    void firstFlagsPrecedeUserFlags() {
+        var props = new Properties();
+        props.setProperty(IreeConfig.COMPILER_FLAGS, "--iree-llvmcpu-enable-ukernels=default");
+        var config =
+                config(props, Map.of())
+                        .withFirstFlags(List.of("--iree-llvmcpu-enable-ukernels=none"));
+        List<String> flags = config.compilerFlags();
+        assertEquals(
+                List.of(
+                        "--iree-llvmcpu-enable-ukernels=none",
+                        "--iree-llvmcpu-enable-ukernels=default"),
+                flags.subList(flags.size() - 2, flags.size()));
+    }
+
+    @Test
     void splitFlags() {
         assertEquals(List.of(), IreeConfig.splitFlags("   "));
         assertEquals(List.of("a", "b"), IreeConfig.splitFlags(" a  b "));

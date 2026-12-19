@@ -119,6 +119,28 @@ public record IreeConfig(
         return PackagedLibrary.find("jota_iree_rt");
     }
 
+    /**
+     * This configuration with {@code flags} put before the extra flags: a program that needs them
+     * (a fused decode needs the mmt4d ukernels off) gets them without the user's help, and a user
+     * flag, which comes later, still overrides them.
+     */
+    public IreeConfig withFirstFlags(List<String> flags) {
+        var all = new ArrayList<String>(flags);
+        all.addAll(extraFlags);
+        return new IreeConfig(
+                compilerLib,
+                targetDevice,
+                targetBackends,
+                targetCpu,
+                List.copyOf(all),
+                dumpDir,
+                resolvedCompilerLib,
+                resolvedRuntimeLib,
+                driver,
+                format,
+                stableHloVersion);
+    }
+
     /** Compiler flags selecting the target, followed by the user's extra flags. */
     public List<String> compilerFlags() {
         var flags = new ArrayList<String>();
