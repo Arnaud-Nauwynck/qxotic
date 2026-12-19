@@ -18,6 +18,7 @@ import com.qxotic.jota.stablehlo.ir.Operation;
 import com.qxotic.jota.stablehlo.ir.Program;
 import com.qxotic.jota.stablehlo.ir.Value;
 import com.qxotic.jota.stablehlo.op.OptimizationBarrierOp;
+import com.qxotic.jota.stablehlo.text.MlirPrinter;
 import com.qxotic.jota.stablehlo.type.FloatType;
 import com.qxotic.jota.stablehlo.type.TensorType;
 import java.util.HashMap;
@@ -124,5 +125,53 @@ class WeightValuesTest {
         float[] sequenced = Hlo.toFloats(Hlo.run(build(true).program(), "main", inputs).get(0));
         float[] plain = Hlo.toFloats(Hlo.run(build(false).program(), "main", inputs).get(0));
         assertArrayEquals(plain, sequenced);
+    }
+
+    /** A Q4_K projection [32 × 512] of 4 rows, through {@link WeightValues#linear}. */
+    private static Program q4kProjection(boolean fused, boolean plain) {
+        HloModule m = new HloModule();
+        HloFunction fn = m.function("main");
+        HloBuilder b = fn.body();
+        Value x = fn.arg("x", TensorType.of(FloatType.F32, 4, 512));
+        Value w = fn.arg("w", Quant.storage(Quant.Format.Q4_K, 32, 512));
+        Value y;
+        if (plain) {
+            y = Linear.apply(b, x, Quant.dequant(b, Quant.Format.Q4_K, w));
+        } else {
+            java.util.function.Supplier<WeightValues> make =
+                    () -> new WeightValues(b, Map.of("w", w), n -> Quant.Format.Q4_K);
+            WeightValues wv =
+                    fused
+                            ? ScopedValue.where(WeightValues.FUSED_DECODE, true).call(make::get)
+                            : make.get();
+            y = wv.linear("w", x);
+        }
+        fn.returns(y);
+        return m.build();
+    }
+
+    @Test
+    void aFusedQ4kProjectionIsUntiledByPlaneAndGivesThePlainValues() {
+        Random r = new Random(5);
+        Tensor x = Hlo.f32(Hlo.random(r, 4 * 512, 1f), 4, 512);
+        TensorType q = Quant.storage(Quant.Format.Q4_K, 32, 512);
+        byte[] raw = QuantTest.randomBlocks(Quant.Format.Q4_K, 32L * 512 / 256, r, 0.2f);
+        Tensor w = Tensor.of(new DenseElementsAttr(q, raw, false));
+        Program fused = q4kProjection(true, false);
+        Hlo.assertVerifies(fused);
+        Hlo.assertRoundTrips(fused);
+        String text = MlirPrinter.print(fused);
+        assertTrue(!text.contains("stablehlo.while"), "untiled");
+        assertTrue(!text.contains("stablehlo.iota"), "no iota nibble selection");
+        assertTrue(text.contains("batching_dims = [1] x [1]"), text);
+        assertTrue(
+                MlirPrinter.print(q4kProjection(false, false)).contains("stablehlo.while"),
+                "unfused: tiled");
+        float[] plain = Hlo.toFloats(Hlo.run(q4kProjection(false, true), "main", x, w).get(0));
+        float[] got = Hlo.toFloats(Hlo.run(fused, "main", x, w).get(0));
+        assertEquals(plain.length, got.length);
+        for (int i = 0; i < plain.length; i++) {
+            assertEquals(plain[i], got[i], 1e-4f * (1 + Math.abs(plain[i])), "at " + i);
+        }
     }
 }

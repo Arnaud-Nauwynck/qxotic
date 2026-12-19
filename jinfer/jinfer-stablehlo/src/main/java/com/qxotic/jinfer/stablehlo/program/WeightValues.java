@@ -32,14 +32,24 @@ public final class WeightValues {
     private final Map<String, Value> stored;
     private final Function<String, Quant.Format> format;
     private final Map<String, Value> dense = new HashMap<>();
+    private final boolean fused;
     private Value frontier;
     private Value gateFrontier, gate;
+
+    /**
+     * Bound to true while exporting for a backend that fuses a decode into its contraction when the
+     * program is shaped for it (IREE, {@code HloExports.WeightMode.RAW_FUSED}): {@link #linear}
+     * then contracts a {@link Quant#hasPlanes} weight through {@link Linear#applyPlanes}, untiled,
+     * instead of {@link Linear#applyTiled}. Read when a WeightValues is created.
+     */
+    public static final ScopedValue<Boolean> FUSED_DECODE = ScopedValue.newInstance();
 
     public WeightValues(
             HloBuilder b, Map<String, Value> stored, Function<String, Quant.Format> format) {
         this.b = b;
         this.stored = stored;
         this.format = format;
+        this.fused = FUSED_DECODE.orElse(false);
     }
 
     /** Weight {@code name} as f32 of its logical dims. */
@@ -123,6 +133,11 @@ public final class WeightValues {
                     b.dotGeneral(w, x, new long[0], new long[0], new long[] {1}, new long[] {1}),
                     1,
                     0);
+        }
+        if (fused && Quant.hasPlanes(f)) {
+            // The decode runs inside the contraction: no f32 weight, so no frontier barrier and
+            // no tiling (IREE: a 4096 × 2048 Q4_K projection 3.12 → 0.41 ms).
+            return Linear.applyPlanes(b, x, Quant.planes(b, f, s));
         }
         long tile = TILE_ROWS;
         while (logical[0] % tile != 0) {
