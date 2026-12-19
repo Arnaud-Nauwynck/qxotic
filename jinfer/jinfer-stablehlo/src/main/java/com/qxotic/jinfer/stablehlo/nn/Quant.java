@@ -359,6 +359,13 @@ public final class Quant {
      * {@code [L..., nb, 17]}: E8M0 exponent e, qs[16] of E2M1 codes; v = value(code)·2^(e−128) with
      * {@code Convert.dequantMxfp4}'s scale bits ({@code e < 2}: subnormal {@code 0x200000 << e},
      * else {@code (e − 1) << 23}).
+     *
+     * <p>Known XLA deviation (qxotic-e3f): for {@code e < 2} the scale is subnormal, and XLA CPU
+     * flushes denormals, so the elements of those blocks that are below {@code FLT_MIN} decode to
+     * zero where the interpreter keeps them. All such elements are at most {@code 12·2^-127} (about
+     * 7.1e-38; the codes are twice the E2M1 values). Rescaling does not fix it: the product is
+     * subnormal too. Accepted as below any dot-product significance; the bound is pinned by
+     * {@code MxfpSubnormalTest#mxfp4SubnormalScalesStayBelowNormalRange}.
      */
     private static Value mxfp4(HloBuilder b, Value raw, long[] lead, Value gate) {
         Value e = b.reshape(u8(b, bytes(b, raw, 0, 1)), lead);
