@@ -95,6 +95,24 @@ class QuantXlaBench {
                     xb,
                     (b, w) -> b.optimizationBarrier(b.convert(w, FloatType.F32)).get(0),
                     true);
+            // qxotic-1t8.4: rank-1 result [N] = W [N,K] . x [K] (the form CpuInstructionFusion lets
+            // fuse a producer of W into the dot)
+            timeY(
+                    api,
+                    client,
+                    "bf16 -> f32 dot, x [K]",
+                    TensorType.of(FloatType.BF16, N, K),
+                    wBf16,
+                    xb,
+                    (b, w, xv) -> gemv1(b, b.convert(w, FloatType.F32), xv));
+            timeY(
+                    api,
+                    client,
+                    "dequant + dot, x [K]",
+                    rawT,
+                    wRaw,
+                    xb,
+                    (b, w, xv) -> gemv1(b, Quant.dequant(b, f, w), xv));
             time(
                     api,
                     client,
@@ -136,6 +154,13 @@ class QuantXlaBench {
                     (b, w) -> Quant.dequantBlocks(b, f, w),
                     null);
         }
+    }
+
+    /** {@code W [N,K] . x [K] -> [N]}, returned as {@code [1,N]}. */
+    private static Value gemv1(HloBuilder b, Value w, Value x) {
+        Value x1 = b.reshape(x, K);
+        Value y = b.dotGeneral(w, x1, new long[0], new long[0], new long[] {1}, new long[] {0});
+        return b.reshape(y, 1, N);
     }
 
     private static BiFunction<HloBuilder, Value, Value> deq(Quant.Format f) {
