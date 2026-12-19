@@ -570,9 +570,10 @@ public final class Quant {
      * <p>Decoded over {@code [L..., nb, h, a, c, 32]} ({@code half} and {@code e} merged,
      * contiguous in ql and qh), the scale broadcast to {@code [.., 2, 16]} and merged likewise, so
      * the innermost loop of a fused decode runs over 32 elements: over 16, LLVM fully unrolls it
-     * before vectorizing and XLA CPU's decode stays scalar. The 2-bit fields of qh each take a
-     * constant shift, concatenated on the {@code k} axis (a shift by a broadcast {@code 4a + 2c} is
-     * scalar too). Qwen4-35B's 512 × 2048 expert on XLA CPU: decode + dot 0.90 → 0.42 ms.
+     * before vectorizing and XLA CPU's decode stays scalar. The 2-bit fields of qh are one
+     * broadcast and one shift by an iota {@code 4a + 2c} (no concatenate: on IREE, one dispatch per
+     * field). Qwen4-35B's 512 × 2048 expert on XLA CPU: decode + dot 0.90 → 0.42 ms (with the
+     * concatenate; the iota form is not yet timed on XLA).
      */
     private static Value q6_k(HloBuilder b, Value raw, long[] lead, Value gate) {
         long[] es = dims(lead, 2, 2, 2, 2, 16);
@@ -580,13 +581,15 @@ public final class Quant {
         int h = lead.length;
         Value ql = expand(b, b.reshape(u8(b, bytes(b, raw, 0, 128)), dims(lead, 2, 1, 2, 32)), e32);
         Value nib = nibble(b, ql, h + 1);
-        long[] one = dims(lead, 2, 1, 32);
-        Value qh = b.reshape(u8(b, bytes(b, raw, 128, 192)), one);
-        Value[] parts = new Value[4];
-        for (int k = 0; k < 4; k++) {
-            parts[k] = b.and(b.shiftRightLogical(qh, i32(b, one, 2 * k)), i32(b, one, 3));
-        }
-        Value hi = b.reshape(b.concatenate(h + 1, parts), e32);
+        // qh broadcast over (a, c), each element shifted by its own 2k = 4a + 2c: no concatenate of
+        // the four 2-bit fields (IREE made one dispatch per field, each a slow memcpy)
+        Value qh =
+                expand(b, b.reshape(u8(b, bytes(b, raw, 128, 192)), dims(lead, 2, 1, 1, 32)), e32);
+        Value shift =
+                b.add(
+                        b.mul(b.iota(IntegerType.I32, h + 1, e32), i32(b, e32, 4)),
+                        b.mul(b.iota(IntegerType.I32, h + 2, e32), i32(b, e32, 2)));
+        Value hi = b.and(b.shiftRightLogical(qh, shift), i32(b, e32, 3));
         Value q = b.sub(b.or(nib, b.shiftLeft(hi, i32(b, e32, 4))), i32(b, e32, 32));
         Value d = f16(b, raw, 208, lead);
         Value sc = b.convert(bytes(b, raw, 192, 208), FloatType.F32);
