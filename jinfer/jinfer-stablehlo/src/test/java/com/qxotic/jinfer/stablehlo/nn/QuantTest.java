@@ -160,6 +160,18 @@ public class QuantTest {
         }
     }
 
+    /** The qh bit fields are one broadcast and one iota shift: IREE makes a dispatch per concat. */
+    @org.junit.jupiter.api.Test
+    void q6kDecodeHasNoConcatenate() {
+        HloModule m = new HloModule();
+        HloFunction fn = m.function("main");
+        TensorType st = Quant.storage(Quant.Format.Q6_K, new long[] {2, 3, 256});
+        fn.returns(Quant.dequant(fn.body(), Quant.Format.Q6_K, fn.arg("w", st)));
+        String text = com.qxotic.jota.stablehlo.text.MlirPrinter.print(m.build());
+        org.junit.jupiter.api.Assertions.assertFalse(
+                text.contains("stablehlo.concatenate"), "Q6_K decode concatenates");
+    }
+
     @ParameterizedTest
     @EnumSource(
             value = Quant.Format.class,
