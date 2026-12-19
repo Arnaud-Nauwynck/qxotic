@@ -48,7 +48,7 @@ import java.util.stream.Stream;
  *
  * <pre>
  * HloExportTool MODEL.gguf --out DIR [--name NAME] [--context 4096] [--prefill 32,128]
- *               [--weights f32|bf16|raw] [--draft D [--mtp MTP.gguf]] [--media 64,256]
+ *               [--weights f32|bf16|raw|raw_fused] [--draft D [--mtp MTP.gguf]] [--media 64,256]
  *               [--entries] [--only ENTRY[,ENTRY...]] [--force]
  *               [--mmproj MMPROJ.gguf --vision 256,1024 [--vision-weights f32|f16|bf16]]
  * </pre>
@@ -64,6 +64,10 @@ import java.util.stream.Stream;
  * entry alone as {@code @main} ({@link ExportedModel#entryProgram}), for compilers that take one
  * function (PJRT, {@code iree-compile}). With {@code --mmproj} and {@code --vision}, {@code
  * DIR/NAME.vision/} holds the vision tower's package ({@link HloVision#export}).
+ *
+ * <p>{@code --weights raw_fused}: {@code raw}, the program shaped for IREE's decode fusion ({@link
+ * HloExports.WeightMode#RAW_FUSED}); compile it with {@code --iree-llvmcpu-enable-ukernels=none}
+ * ({@code JOTA_IREE_COMPILER_FLAGS}), or the decode is not fused.
  *
  * <p>{@code --only decode} keeps only the named entries ({@link ExportedModel#only}): each is the
  * same function as in the whole export, so a backend experiment on one entry compiles a fifth of
@@ -151,7 +155,7 @@ public final class HloExportTool {
     static final String USAGE =
             """
             usage: HloExportTool MODEL.gguf --out DIR [--name NAME] [--context 4096]
-                     [--prefill 32[,128...]] [--weights f32|bf16|raw] [--draft D [--mtp MTP.gguf]]
+                     [--prefill 32[,128...]] [--weights f32|bf16|raw|raw_fused] [--draft D [--mtp MTP.gguf]]
                      [--media N[,N...]] [--entries] [--only ENTRY[,ENTRY...]] [--force]
                      [--mmproj MMPROJ.gguf --vision N[,N...] [--vision-weights f32|f16|bf16]]\
             """;

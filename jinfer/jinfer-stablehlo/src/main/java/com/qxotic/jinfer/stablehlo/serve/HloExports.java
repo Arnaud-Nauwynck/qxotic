@@ -33,6 +33,7 @@ import com.qxotic.jinfer.stablehlo.models.qwen4exp.Qwen4ExpHloExporter;
 import com.qxotic.jinfer.stablehlo.nn.Quant;
 import com.qxotic.jinfer.stablehlo.program.ExportedModel;
 import com.qxotic.jinfer.stablehlo.program.KvCheckpoints;
+import com.qxotic.jinfer.stablehlo.program.WeightValues;
 import com.qxotic.jinfer.stablehlo.runtime.GgufWeights;
 import com.qxotic.jota.memory.MemoryView;
 import com.qxotic.jota.stablehlo.type.ElementType;
@@ -100,7 +101,13 @@ public final class HloExports {
          * Matrices in a block format the program decodes ({@link #BLOCK_FORMATS}: Q8_0, Q4_0, Q4_1,
          * Q5_0, Q5_1, MXFP4, NVFP4, Q4_K, Q5_K, Q6_K) kept as GGUF blocks; others f32.
          */
-        RAW;
+        RAW,
+        /**
+         * {@link #RAW}, the program shaped for a backend that fuses a decode into its contraction
+         * (IREE, with the mmt4d ukernels off): Q4_K projections of a few rows contracted by nibble
+         * plane, untiled ({@code WeightValues#FUSED_DECODE}). XLA runs it too, slower.
+         */
+        RAW_FUSED;
 
         public static WeightMode parse(String s) {
             return valueOf(s.trim().toUpperCase(java.util.Locale.ROOT));
@@ -164,9 +171,21 @@ public final class HloExports {
             GGUF gguf,
             Map<String, MemoryView<MemorySegment>> tensors,
             Settings s) {
+        if (s.weights() == WeightMode.RAW_FUSED) {
+            return ScopedValue.where(WeightValues.FUSED_DECODE, true)
+                    .call(() -> exportModel(model, gguf, tensors, s));
+        }
+        return exportModel(model, gguf, tensors, s);
+    }
+
+    private static ExportedModel exportModel(
+            LanguageModel<?, ?, ?> model,
+            GGUF gguf,
+            Map<String, MemoryView<MemorySegment>> tensors,
+            Settings s) {
         ElementType type = s.weights() == WeightMode.BF16 ? FloatType.BF16 : FloatType.F32;
         Map<String, Quant.Format> formats =
-                s.weights() == WeightMode.RAW
+                s.weights() == WeightMode.RAW || s.weights() == WeightMode.RAW_FUSED
                         ? GgufWeights.formats(tensors, FORMAT_FALLBACKS, BLOCK_FORMATS)
                         : Map.of();
         int ctx = s.contextCapacity();

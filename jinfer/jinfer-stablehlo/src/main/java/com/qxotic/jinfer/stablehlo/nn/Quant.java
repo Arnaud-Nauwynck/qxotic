@@ -248,6 +248,49 @@ public final class Quant {
         };
     }
 
+    /** The formats {@link #planes} decodes. */
+    public static boolean hasPlanes(Format f) {
+        return f == Format.Q4_K;
+    }
+
+    /**
+     * {@code stored} ({@code [out, nb, blockBytes]}) as planes for a contraction that fuses the
+     * decode (IREE, {@code Linear.applyPlanes}): plane {@code h} is {@code [out, nb·4, 32]} f32,
+     * element {@code [r, 4b + g, e]} = element {@code (g, h, e)} of block {@code b} (the low,
+     * {@code h = 0}, or high nibble of byte {@code 32g + e}). Each plane is decoded from the i8
+     * bytes by i8 operations only ({@code q & 15}, {@code q >>> 4}), its scales of a lower rank:
+     * IREE clones such a "bit-extend" decode into the contraction's dispatch, so the f32 weight is
+     * never written; an i32 operand of full rank (the {@code iota} shift of {@link #nibble}) or a
+     * reshape between decode and dot stops it.
+     */
+    public static Value[] planes(HloBuilder b, Format f, Value stored) {
+        if (!hasPlanes(f)) {
+            throw new IllegalArgumentException(f + " has no plane decode");
+        }
+        long[] lead = Arrays.copyOf(HloBuilder.dims(stored), HloBuilder.dims(stored).length - 1);
+        if (lead.length != 2) {
+            throw new IllegalArgumentException("planes of a matrix [out, nb, bytes] only");
+        }
+        long out = lead[0], groups = lead[1] * 4;
+        Value[] dm = scalesAndMins(b, stored, lead, null); // [out, nb, 4, 2] each
+        long[] ps = {out, groups, 32};
+        Value q = b.reshape(bytes(b, stored, 16, 144), ps); // i8
+        Value[] planes = new Value[2];
+        for (int h = 0; h < 2; h++) {
+            Value nib =
+                    h == 0
+                            ? b.and(q, b.splatLike(q, 15))
+                            : b.shiftRightLogical(q, b.splatLike(q, 4));
+            Value sc = b.reshape(b.sliceAxis(dm[0], 3, h, h + 1), out, groups);
+            Value mn = b.reshape(b.sliceAxis(dm[1], 3, h, h + 1), out, groups);
+            planes[h] =
+                    b.sub(
+                            b.mul(b.convert(nib, FloatType.F32), expand(b, sc, ps)),
+                            expand(b, mn, ps));
+        }
+        return planes;
+    }
+
     // ------------------------------------------------------------ decoders
     // Per-block values (f16 scales, unpacked 6-bit scales) go through an optimization_barrier:
     // computed once per block, not re-derived for every element of a fused decode loop.

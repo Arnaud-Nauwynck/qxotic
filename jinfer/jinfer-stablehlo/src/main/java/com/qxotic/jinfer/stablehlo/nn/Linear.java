@@ -44,6 +44,37 @@ public final class Linear {
         return b.dotGeneral(b.reshape(x, xs), wBlocks, new long[0], new long[0], lc, rc);
     }
 
+    /**
+     * {@code x · Wᵀ} ({@code x [T, in]}) for a weight given as {@code Quant.planes} ({@code [out,
+     * P, 32]} each, {@code in = 64·P}): {@code x} viewed as {@code [T, P/4, 4, 2, 32]}, plane
+     * {@code h} contracted with its half {@code h} as a {@code dot_general} batched over the {@code
+     * P} blocks of 32 and contracted over the 32 ({@code [P, out, T]}), the planes added, summed
+     * over {@code P} and transposed to {@code [T, out]}. One batch axis and one contracting axis,
+     * and no reshape of the plane, is what lets IREE fuse the decode into the contraction (with the
+     * mmt4d ukernels off: {@code --iree-llvmcpu-enable-ukernels=none}).
+     */
+    public static Value applyPlanes(HloBuilder b, Value x, Value... planes) {
+        long[] pd = HloBuilder.dims(planes[0]);
+        long out = pd[0], groups = pd[1], t = HloBuilder.dims(x)[0];
+        long nb = groups / 4;
+        Value xv = b.reshape(x, t, nb, 4, planes.length, 32);
+        Value sum = null;
+        for (int h = 0; h < planes.length; h++) {
+            Value xh = b.reshape(b.sliceAxis(xv, 3, h, h + 1), t, groups, 32);
+            Value p =
+                    b.dotGeneral(
+                            planes[h],
+                            b.convert(xh, HloBuilder.type(planes[h]).elementType()),
+                            new long[] {1},
+                            new long[] {1},
+                            new long[] {2},
+                            new long[] {2}); // [P, out, T]
+            sum = sum == null ? p : b.add(sum, p);
+        }
+        Value y = b.transpose(b.reduceSum(sum, 0), 1, 0); // [T, out]
+        return b.convert(y, HloBuilder.type(x).elementType());
+    }
+
     /** {@code x · Wᵀ + bias}, {@code bias} is {@code [out]}. */
     public static Value apply(HloBuilder b, Value x, Value w, Value bias) {
         Value y = apply(b, x, w);
