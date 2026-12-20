@@ -191,6 +191,16 @@ public final class WeightValues {
             public Value decode(HloBuilder bb, Value storedRows) {
                 return Quant.dequant(bb, format.apply(name), storedRows);
             }
+
+            @Override
+            public boolean hasPlanes() {
+                return WeightValues.this.fused && Quant.hasPlanes(format.apply(name));
+            }
+
+            @Override
+            public Value[] planes(HloBuilder bb, Value storedRows) {
+                return Quant.planes(bb, format.apply(name), storedRows);
+            }
         };
     }
 

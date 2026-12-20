@@ -78,6 +78,36 @@ public final class Linear {
         return b.convert(y, HloBuilder.type(x).elementType());
     }
 
+    /**
+     * {@link #applyPlanes} per batch: {@code a [G, R, in]} against planes {@code [G, out, P, 32]}
+     * each (a gathered expert stack's planes), giving {@code [G, out, R]}. Batch {@code G} and
+     * group {@code P} are batch axes of one {@code dot_general} per plane, the 32 its contraction.
+     */
+    public static Value batchedPlanes(HloBuilder b, Value a, Value... planes) {
+        long[] pd = HloBuilder.dims(planes[0]);
+        long g = pd[0], out = pd[1], groups = pd[2];
+        long[] ad = HloBuilder.dims(a);
+        long r = ad[1];
+        int n = planes.length;
+        long nb = groups * n / 8, gb = 8 / n;
+        Value av = b.reshape(a, g, r, nb, gb, n, 32);
+        Value sum = null;
+        for (int h = 0; h < n; h++) {
+            Value xh = b.reshape(b.sliceAxis(av, 4, h, h + 1), g, r, groups, 32);
+            Value p =
+                    b.dotGeneral(
+                            planes[h],
+                            b.convert(xh, HloBuilder.type(planes[h]).elementType()),
+                            new long[] {0, 2},
+                            new long[] {0, 2},
+                            new long[] {3},
+                            new long[] {3}); // [G, P, out, R]
+            sum = sum == null ? p : b.add(sum, p);
+        }
+        Value y = b.reduceSum(sum, 1); // [G, out, R]
+        return b.convert(y, HloBuilder.type(a).elementType());
+    }
+
     /** {@code x · Wᵀ + bias}, {@code bias} is {@code [out]}. */
     public static Value apply(HloBuilder b, Value x, Value w, Value bias) {
         Value y = apply(b, x, w);

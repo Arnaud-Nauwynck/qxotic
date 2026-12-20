@@ -273,6 +273,55 @@ public class QuantTest {
         Hlo.assertClose(y[0], y[1], 1e-4, 1e-4);
     }
 
+    /**
+     * {@link Linear#batchedPlanes}: per batch element, the planes' product equals the dequantized
+     * stack's batched dot.
+     */
+    @ParameterizedTest
+    @EnumSource(
+            value = Quant.Format.class,
+            names = {"Q4_K", "Q6_K"})
+    void batchedPlanesMatchDequantThenBatchedDot(Quant.Format f) {
+        long g = 3, out = 4, in = 512, rows = 2;
+        Random r = new Random(13);
+        TensorType st = Quant.storage(f, new long[] {g, out, in});
+        byte[] raw = randomBlocks(f, g * out * in / f.elementsPerBlock(), r, 0.05f);
+        float[] x = new float[Math.toIntExact(g * rows * in)];
+        for (int i = 0; i < x.length; i++) {
+            x[i] = r.nextFloat() * 2 - 1;
+        }
+        TensorType xt = TensorType.of(com.qxotic.jota.stablehlo.type.FloatType.F32, g, rows, in);
+        float[][] y = new float[2][];
+        for (int v = 0; v < 2; v++) {
+            HloModule m = new HloModule();
+            HloFunction fn = m.function("main");
+            var w = fn.arg("w", st);
+            var xv = fn.arg("x", xt);
+            var b = fn.body();
+            fn.returns(
+                    v == 0
+                            ? b.dotGeneral(
+                                    Quant.dequant(b, f, w),
+                                    xv,
+                                    new long[] {0},
+                                    new long[] {0},
+                                    new long[] {2},
+                                    new long[] {2})
+                            : Linear.batchedPlanes(b, xv, Quant.planes(b, f, w)));
+            Program p = m.build();
+            Hlo.assertVerifies(p);
+            y[v] =
+                    Hlo.toFloats(
+                            Hlo.run(
+                                            p,
+                                            "main",
+                                            Tensor.of(new DenseElementsAttr(st, raw, false)),
+                                            Hlo.f32(x, g, rows, in))
+                                    .get(0));
+        }
+        Hlo.assertClose(y[0], y[1], 1e-4, 1e-4);
+    }
+
     /** The Q6_K planes have no concatenate and no i32 iota: the IREE bit-extend form. */
     @org.junit.jupiter.api.Test
     void q6kPlanesHaveNoConcatenateOrIota() {

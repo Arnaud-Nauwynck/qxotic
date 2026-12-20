@@ -118,6 +118,19 @@ public final class Moe {
             throw new UnsupportedOperationException("no stored form");
         }
 
+        /**
+         * Whether {@link #planes} is the decode fused into the contraction ({@code Quant#planes}):
+         * the loop then contracts the planes of the stored rows, with no f32 expert.
+         */
+        default boolean hasPlanes() {
+            return false;
+        }
+
+        /** The planes ({@code Quant#planes}) of {@code storedRows}; see {@link #hasPlanes}. */
+        default Value[] planes(HloBuilder b, Value storedRows) {
+            throw new UnsupportedOperationException("no planes form");
+        }
+
         /** The experts at {@code indices [N]} i32, {@code [N, ...]}. */
         Value take(Value indices);
 
@@ -673,24 +686,10 @@ public final class Moe {
                             Value xv = c.arg(7);
                             long[] xd = HloBuilder.dims(xv);
                             Value xr = bb.reshape(bb.take(xv, tileRows), group, tile, xd[1]);
-                            Value u = expertDot(bb, up.decode(bb, bb.take(c.arg(9), expert)), xr);
-                            Value g =
-                                    gate == null
-                                            ? null
-                                            : expertDot(
-                                                    bb,
-                                                    gate.decode(bb, bb.take(c.arg(11), expert)),
-                                                    xr);
+                            Value u = project(bb, up, c.arg(9), expert, xr);
+                            Value g = gate == null ? null : project(bb, gate, c.arg(11), expert, xr);
                             Value h = act.apply(bb, g, u); // [G, Fe, R]
-                            // [G, D, Fe] · [G, Fe, R] → [G, D, R]
-                            Value o =
-                                    bb.dotGeneral(
-                                            down.decode(bb, bb.take(c.arg(10), expert)),
-                                            h,
-                                            new long[] {0},
-                                            new long[] {0},
-                                            new long[] {2},
-                                            new long[] {1});
+                            Value o = projectDown(bb, down, c.arg(10), expert, h); // [G, D, R]
                             long[] grt = {group, tile, xd[0]};
                             Value hit =
                                     bb.and(
@@ -729,6 +728,30 @@ public final class Moe {
     /** {@code w · aᵀ} per expert: {@code w [G, F, D]}, {@code a [G, R, D]} → {@code [G, F, R]}. */
     private static Value expertDot(HloBuilder b, Value w, Value a) {
         return b.dotGeneral(w, a, new long[] {0}, new long[] {0}, new long[] {2}, new long[] {2});
+    }
+
+    /**
+     * The experts {@code expert} [G] of stack {@code stack} (its stored form) times {@code xr [G,
+     * R, D]}: {@code [G, F, R]}, decoded to f32 or contracted as planes.
+     */
+    private static Value project(
+            HloBuilder b, Experts e, Value stack, Value expert, Value xr) {
+        Value rows = b.take(stack, expert);
+        return e.hasPlanes()
+                ? Linear.batchedPlanes(b, xr, e.planes(b, rows))
+                : expertDot(b, e.decode(b, rows), xr);
+    }
+
+    /** As {@link #project} for the down stack, on {@code h [G, Fe, R]}: {@code [G, D, R]}. */
+    private static Value projectDown(
+            HloBuilder b, Experts e, Value stack, Value expert, Value h) {
+        Value rows = b.take(stack, expert);
+        if (e.hasPlanes()) {
+            return Linear.batchedPlanes(b, b.transpose(h, 0, 2, 1), e.planes(b, rows));
+        }
+        // [G, D, Fe] · [G, Fe, R] → [G, D, R]
+        return b.dotGeneral(
+                e.decode(b, rows), h, new long[] {0}, new long[] {0}, new long[] {2}, new long[] {1});
     }
 
     private static Value dense(

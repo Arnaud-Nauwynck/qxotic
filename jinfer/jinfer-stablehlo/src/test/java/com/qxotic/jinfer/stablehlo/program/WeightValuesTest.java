@@ -9,6 +9,7 @@ import com.qxotic.jinfer.stablehlo.build.HloBuilder;
 import com.qxotic.jinfer.stablehlo.build.HloFunction;
 import com.qxotic.jinfer.stablehlo.build.HloModule;
 import com.qxotic.jinfer.stablehlo.nn.Linear;
+import com.qxotic.jinfer.stablehlo.nn.Moe;
 import com.qxotic.jinfer.stablehlo.nn.Quant;
 import com.qxotic.jinfer.stablehlo.nn.QuantTest;
 import com.qxotic.jinfer.stablehlo.testing.Hlo;
@@ -20,6 +21,7 @@ import com.qxotic.jota.stablehlo.ir.Value;
 import com.qxotic.jota.stablehlo.op.OptimizationBarrierOp;
 import com.qxotic.jota.stablehlo.text.MlirPrinter;
 import com.qxotic.jota.stablehlo.type.FloatType;
+import com.qxotic.jota.stablehlo.type.IntegerType;
 import com.qxotic.jota.stablehlo.type.TensorType;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -27,6 +29,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * {@link WeightValues}' decode order: a matrix weight is decoded behind an {@code
@@ -173,5 +177,91 @@ class WeightValuesTest {
         for (int i = 0; i < plain.length; i++) {
             assertEquals(plain[i], got[i], 1e-4f * (1 + Math.abs(plain[i])), "at " + i);
         }
+    }
+
+    /**
+     * {@link Moe.Impl#LOOP} under {@code FUSED_DECODE} contracts the expert planes ({@link
+     * Quant#planes}, {@link Linear#batchedPlanes}) instead of decoding each expert to f32: the
+     * same values as the decoded loop.
+     */
+    @ParameterizedTest
+    @EnumSource(
+            value = Quant.Format.class,
+            names = {"Q4_K", "Q6_K"})
+    void fusedExpertLoopMatchesTheDecodedLoop(Quant.Format f) {
+        int tokens = 6, k = 2, experts = 4, dim = 256, fe = 512;
+        Random r = new Random(21);
+        TensorType gt = Quant.storage(f, new long[] {experts, fe, dim});
+        TensorType dt = Quant.storage(f, new long[] {experts, dim, fe});
+        Object[] stacks = {
+            Tensor.of(
+                    new DenseElementsAttr(
+                            gt,
+                            QuantTest.randomBlocks(
+                                    f, (long) experts * fe * dim / f.elementsPerBlock(), r, 0.05f),
+                            false)),
+            Tensor.of(
+                    new DenseElementsAttr(
+                            gt,
+                            QuantTest.randomBlocks(
+                                    f, (long) experts * fe * dim / f.elementsPerBlock(), r, 0.05f),
+                            false)),
+            Tensor.of(
+                    new DenseElementsAttr(
+                            dt,
+                            QuantTest.randomBlocks(
+                                    f, (long) experts * dim * fe / f.elementsPerBlock(), r, 0.05f),
+                            false))
+        };
+        Object x = Hlo.f32(Hlo.random(r, tokens * dim, 1f), tokens, dim);
+        Object wts = Hlo.f32(Hlo.random(r, tokens * k, 0.5f), tokens, k);
+        float[][] y = new float[2][];
+        for (int v = 0; v < 2; v++) {
+            HloModule m = new HloModule();
+            HloFunction fn = m.function("main");
+            HloBuilder b = fn.body();
+            Value xv = fn.arg("x", TensorType.of(FloatType.F32, tokens, dim));
+            Value wv = fn.arg("wts", TensorType.of(FloatType.F32, tokens, k));
+            Map<String, Value> stored = new LinkedHashMap<>();
+            stored.put("g", fn.arg("g", gt));
+            stored.put("u", fn.arg("u", gt));
+            stored.put("d", fn.arg("d", dt));
+            // expert ids (t + k') mod E, as i32
+            IntegerType i32 = IntegerType.I32;
+            Value ids =
+                    b.remainder(
+                            b.add(b.iota(i32, 0, tokens, k), b.iota(i32, 1, tokens, k)),
+                            b.constant(TensorType.of(i32, tokens, k), experts));
+            Moe.Routing routing = new Moe.Routing(wv, ids);
+            WeightValues w =
+                    ScopedValue.where(WeightValues.FUSED_DECODE, v == 1)
+                            .call(() -> new WeightValues(b, stored, n -> f));
+            fn.returns(
+                    Moe.experts(
+                            b,
+                            Moe.Impl.LOOP,
+                            xv,
+                            routing,
+                            w.experts("g"),
+                            w.experts("u"),
+                            w.experts("d")));
+            Program p = m.build();
+            Hlo.assertVerifies(p);
+            // the loop's decoded expert (one [F, D] f32 per step) exists only without planes
+            String text = com.qxotic.jota.stablehlo.text.MlirPrinter.print(p);
+            assertEquals(v == 0, text.contains("1x512x256xf32"), f + " fused=" + (v == 1));
+            y[v] =
+                    Hlo.toFloats(
+                            Hlo.run(
+                                            p,
+                                            "main",
+                                            x,
+                                            wts,
+                                            stacks[0],
+                                            stacks[1],
+                                            stacks[2])
+                                    .get(0));
+        }
+        Hlo.assertClose(y[0], y[1], 1e-4, 1e-4);
     }
 }
