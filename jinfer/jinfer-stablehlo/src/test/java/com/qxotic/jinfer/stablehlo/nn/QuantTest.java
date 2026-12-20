@@ -229,6 +229,65 @@ public class QuantTest {
         Hlo.assertClose(y[0], y[1], 1e-5, 1e-5);
     }
 
+    /**
+     * {@link Linear#applyPlanes} over {@link Quant#planes} (the decode fused into the plane dot)
+     * equals the dequantized weight's product.
+     */
+    @ParameterizedTest
+    @EnumSource(
+            value = Quant.Format.class,
+            names = {"Q4_K", "Q6_K"})
+    void planesProductMatchesDequantThenDot(Quant.Format f) {
+        long out = 48, in = 2 * 256;
+        int rows = 3;
+        Random r = new Random(9);
+        TensorType st = Quant.storage(f, out, in);
+        byte[] raw = randomBlocks(f, out * in / f.elementsPerBlock(), r);
+        float[] x = new float[Math.toIntExact(rows * in)];
+        for (int i = 0; i < x.length; i++) {
+            x[i] = r.nextFloat() * 2 - 1;
+        }
+        TensorType xt = TensorType.of(com.qxotic.jota.stablehlo.type.FloatType.F32, rows, in);
+        float[][] y = new float[2][];
+        for (int v = 0; v < 2; v++) {
+            HloModule m = new HloModule();
+            HloFunction fn = m.function("main");
+            var w = fn.arg("w", st);
+            var xv = fn.arg("x", xt);
+            var b = fn.body();
+            fn.returns(
+                    v == 0
+                            ? Linear.apply(b, xv, Quant.dequant(b, f, w))
+                            : Linear.applyPlanes(b, xv, Quant.planes(b, f, w)));
+            Program p = m.build();
+            Hlo.assertVerifies(p);
+            y[v] =
+                    Hlo.toFloats(
+                            Hlo.run(
+                                            p,
+                                            "main",
+                                            Tensor.of(new DenseElementsAttr(st, raw, false)),
+                                            Hlo.f32(x, rows, in))
+                                    .get(0));
+        }
+        Hlo.assertClose(y[0], y[1], 1e-4, 1e-4);
+    }
+
+    /** The Q6_K planes have no concatenate and no i32 iota: the IREE bit-extend form. */
+    @org.junit.jupiter.api.Test
+    void q6kPlanesHaveNoConcatenateOrIota() {
+        HloModule m = new HloModule();
+        HloFunction fn = m.function("main");
+        TensorType st = Quant.storage(Quant.Format.Q6_K, 3, 512);
+        var b = fn.body();
+        fn.returns(Quant.planes(b, Quant.Format.Q6_K, fn.arg("w", st))[3]);
+        String text = com.qxotic.jota.stablehlo.text.MlirPrinter.print(m.build());
+        org.junit.jupiter.api.Assertions.assertFalse(
+                text.contains("stablehlo.concatenate"), "Q6_K planes concatenate");
+        org.junit.jupiter.api.Assertions.assertFalse(
+                text.contains("stablehlo.iota"), "Q6_K planes use iota");
+    }
+
     private static byte[] bf16Bytes(Random r, long n) {
         byte[] q = new byte[Math.toIntExact(2 * n)];
         for (int i = 0; i < n; i++) {

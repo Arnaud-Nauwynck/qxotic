@@ -250,18 +250,19 @@ public final class Quant {
 
     /** The formats {@link #planes} decodes. */
     public static boolean hasPlanes(Format f) {
-        return f == Format.Q4_K;
+        return f == Format.Q4_K || f == Format.Q6_K;
     }
 
     /**
      * {@code stored} ({@code [out, nb, blockBytes]}) as planes for a contraction that fuses the
-     * decode (IREE, {@code Linear.applyPlanes}): plane {@code h} is {@code [out, nb·4, 32]} f32,
-     * element {@code [r, 4b + g, e]} = element {@code (g, h, e)} of block {@code b} (the low,
-     * {@code h = 0}, or high nibble of byte {@code 32g + e}). Each plane is decoded from the i8
-     * bytes by i8 operations only ({@code q & 15}, {@code q >>> 4}), its scales of a lower rank:
-     * IREE clones such a "bit-extend" decode into the contraction's dispatch, so the f32 weight is
-     * never written; an i32 operand of full rank (the {@code iota} shift of {@link #nibble}) or a
-     * reshape between decode and dot stops it.
+     * decode (IREE, {@code Linear.applyPlanes}): plane {@code h} is {@code [out, P, 32]} f32, with
+     * {@code P = nb · 8 / n} for {@code n} planes, and element {@code [r, P/nb · b + g, e]} is
+     * element {@code 32·(g·n + h) + e} of block {@code b}. Q4_K: {@code n = 2} (the low, {@code h =
+     * 0}, or high nibble of byte {@code 32g + e}). Q6_K: {@code n = 4} (see {@link #q6kPlanes}).
+     * Each plane is decoded from the i8 bytes by i8 operations only ({@code q & 15}, {@code q >>>
+     * 4}), its scales of a lower rank: IREE clones such a "bit-extend" decode into the
+     * contraction's dispatch, so the f32 weight is never written; an i32 operand of full rank (the
+     * {@code iota} shift of {@link #nibble}) or a reshape between decode and dot stops it.
      */
     public static Value[] planes(HloBuilder b, Format f, Value stored) {
         if (!hasPlanes(f)) {
@@ -270,6 +271,9 @@ public final class Quant {
         long[] lead = Arrays.copyOf(HloBuilder.dims(stored), HloBuilder.dims(stored).length - 1);
         if (lead.length != 2) {
             throw new IllegalArgumentException("planes of a matrix [out, nb, bytes] only");
+        }
+        if (f == Format.Q6_K) {
+            return q6kPlanes(b, stored, lead);
         }
         long out = lead[0], groups = lead[1] * 4;
         Value[] dm = scalesAndMins(b, stored, lead, null); // [out, nb, 4, 2] each
@@ -287,6 +291,53 @@ public final class Quant {
                     b.sub(
                             b.mul(b.convert(nib, FloatType.F32), expand(b, sc, ps)),
                             expand(b, mn, ps));
+        }
+        return planes;
+    }
+
+    /**
+     * Q6_K planes, four of them ({@code p = 2a + c}), each {@code [out, nb·2, 32]}: group {@code
+     * 2b + h} holds the 32 elements {@code 128h + 64a + 32c + e} of block {@code b} (element
+     * {@code (h, a, c, e)} as in {@link #q6_k}). Plane {@code p} takes the nibble {@code a} of
+     * {@code ql[64h + 32c + e]} and the 2-bit field {@code 4a + 2c} of {@code qh[32h + e]}: static
+     * shifts of i8 bytes, and the scale {@code sc[8h + 2k + half]} ({@code k = 2a + c}, {@code half
+     * = e / 16}) broadcast over 16 elements. No iota, no concatenate.
+     */
+    private static Value[] q6kPlanes(HloBuilder b, Value stored, long[] lead) {
+        long out = lead[0], nb = lead[1];
+        long[] g2 = {out, nb * 2, 32};
+        Value ql = b.reshape(bytes(b, stored, 0, 128), out, nb, 2, 2, 32); // [h, c, e]
+        Value qh = b.reshape(bytes(b, stored, 128, 192), out, nb * 2, 32); // [h, e]
+        Value d = f16(b, stored, 208, lead); // [out, nb]
+        Value sc = b.convert(bytes(b, stored, 192, 208), FloatType.F32); // [out, nb, 16]
+        // s[r, b, h, k, half] = d · sc[8h + 2k + half]
+        Value s =
+                b.reshape(
+                        b.mul(expand(b, d, dims(lead, 16)), sc), out, nb, 2, 4, 2); // [.., h, k, half]
+        Value[] planes = new Value[4];
+        for (int a = 0; a < 2; a++) {
+            for (int c = 0; c < 2; c++) {
+                int k = 2 * a + c;
+                Value qlc =
+                        b.reshape(b.sliceAxis(ql, 3, c, c + 1), g2); // [out, nb·2 (h), 32]
+                Value nib =
+                        a == 0
+                                ? b.and(qlc, b.splatLike(qlc, 15))
+                                : b.and(
+                                        b.shiftRightLogical(qlc, b.splatLike(qlc, 4)),
+                                        b.splatLike(qlc, 15));
+                Value hi =
+                        b.and(
+                                b.shiftRightLogical(qh, b.splatLike(qh, 4 * a + 2 * c)),
+                                b.splatLike(qh, 3));
+                Value q =
+                        b.sub(
+                                b.or(nib, b.shiftLeft(hi, b.splatLike(hi, 4))),
+                                b.splatLike(hi, 32));
+                Value sk = b.reshape(b.sliceAxis(s, 3, k, k + 1), out, nb, 2, 2); // [.., h, half]
+                Value skE = b.reshape(expand(b, sk, dims(lead, 2, 2, 16)), g2);
+                planes[2 * a + c] = b.mul(b.convert(q, FloatType.F32), skE);
+            }
         }
         return planes;
     }
