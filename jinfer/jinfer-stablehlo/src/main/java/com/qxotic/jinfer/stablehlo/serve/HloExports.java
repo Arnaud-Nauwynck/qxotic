@@ -171,11 +171,14 @@ public final class HloExports {
             GGUF gguf,
             Map<String, MemoryView<MemorySegment>> tensors,
             Settings s) {
+        // JINFER_NO_SCALE_BARRIERS=1: no per-block optimization_barrier (IREE keeps the tile loops
+        // on the device, see Quant#SCALE_BARRIERS); XLA exports keep them.
+        boolean barriers = !"1".equals(System.getenv("JINFER_NO_SCALE_BARRIERS"));
+        ScopedValue.Carrier c = ScopedValue.where(Quant.SCALE_BARRIERS, barriers);
         if (s.weights() == WeightMode.RAW_FUSED) {
-            return ScopedValue.where(WeightValues.FUSED_DECODE, true)
-                    .call(() -> exportModel(model, gguf, tensors, s));
+            c = c.where(WeightValues.FUSED_DECODE, true);
         }
-        return exportModel(model, gguf, tensors, s);
+        return c.call(() -> exportModel(model, gguf, tensors, s));
     }
 
     private static ExportedModel exportModel(
