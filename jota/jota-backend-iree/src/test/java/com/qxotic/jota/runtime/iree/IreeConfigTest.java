@@ -69,6 +69,27 @@ class IreeConfigTest {
     }
 
     @Test
+    void globalCompilerFlagsAreSeparateFromSessionFlags() {
+        var config =
+                config(
+                        new Properties(),
+                        Map.of(
+                                "JOTA_IREE_COMPILER_GLOBAL_FLAGS",
+                                "--iree-hal-memoization=false \"--a=b c\""));
+        assertEquals(List.of("--iree-hal-memoization=false", "--a=b c"), config.compilerGlobalFlags());
+        assertEquals(
+                List.of(
+                        "--iree-hal-target-device=local",
+                        "--iree-hal-local-target-device-backends=llvm-cpu",
+                        "--iree-llvmcpu-target-cpu=host",
+                        "--iree-llvmcpu-link-embedded=false",
+                        "--iree-input-demote-f64-to-f32=false",
+                        "--iree-input-demote-i64-to-i32=false"),
+                config.compilerFlags());
+        assertEquals(List.of(), config(new Properties(), Map.of()).compilerGlobalFlags());
+    }
+
+    @Test
     void firstFlagsPrecedeUserFlags() {
         var props = new Properties();
         props.setProperty(IreeConfig.COMPILER_FLAGS, "--iree-llvmcpu-enable-ukernels=default");

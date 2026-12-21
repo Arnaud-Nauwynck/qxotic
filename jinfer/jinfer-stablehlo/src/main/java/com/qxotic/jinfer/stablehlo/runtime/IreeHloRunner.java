@@ -104,6 +104,7 @@ public final class IreeHloRunner extends HloRunner {
         description.put("compiler", String.valueOf(compiler.library().path()));
         description.put("compiler_revision", compiler.library().revision());
         description.put("compiler_flags", String.join(" ", compiler.flags()));
+        description.put("compiler_global_flags", String.join(" ", compiler.globalFlags()));
         description.put("runtime", String.valueOf(lib.path()));
         description.put("driver", device.uri());
         // local-task sizes its worker pool from the CPU topology; under taskset this is the N the
@@ -163,6 +164,12 @@ public final class IreeHloRunner extends HloRunner {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             md.update(compiler.library().revision().getBytes(StandardCharsets.UTF_8));
             for (String flag : compiler.flags()) {
+                md.update((byte) 0);
+                md.update(flag.getBytes(StandardCharsets.UTF_8));
+            }
+            // process-wide options, kept apart from the session flags by a marker byte
+            md.update((byte) 2);
+            for (String flag : compiler.globalFlags()) {
                 md.update((byte) 0);
                 md.update(flag.getBytes(StandardCharsets.UTF_8));
             }

@@ -1,5 +1,6 @@
 package com.qxotic.jota.runtime.iree.compiler;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -103,6 +104,29 @@ class IreeCompilerTest {
                     SignalHandlerGuard.currentHandler(signals[i]),
                     "handler of signal " + signals[i] + " replaced by the compiler");
         }
+    }
+
+    /**
+     * {@code --iree-hal-memoization} is an llvm::cl option that a session refuses; as a global it
+     * is accepted, and the library then refuses any other global set for the process.
+     */
+    @Test
+    void globalFlagReachesTheCompiler() {
+        IreeCompiler base = compiler("vmvx");
+        var globals = List.of("--iree-hal-memoization=false");
+        var compiler = new IreeCompiler(base.library(), base.flags(), globals, Optional.empty());
+        assertEquals(globals, compiler.globalFlags());
+        assertTrue(compiler.compileText(ADD).hasVmfbIdentifier(), "not a .vmfb");
+        // the same set again is fine; a different one is refused
+        new IreeCompiler(base.library(), base.flags(), globals, Optional.empty());
+        assertThrows(
+                IreeCompilerException.class,
+                () ->
+                        new IreeCompiler(
+                                base.library(),
+                                base.flags(),
+                                List.of("--iree-hal-memoization=true"),
+                                Optional.empty()));
     }
 
     @Test

@@ -55,6 +55,10 @@ public final class IreeCompilerLibrary {
     private final Path path;
     private final int apiVersion;
     private final String revision;
+    private final MethodHandle setupGlobalCL;
+
+    /** Global (llvm::cl) flags applied by {@link #setGlobalFlags}; null until the first call. */
+    private List<String> globalFlags;
 
     final MethodHandle errorDestroy;
     final MethodHandle errorGetMessage;
@@ -152,6 +156,10 @@ public final class IreeCompilerLibrary {
                         FunctionDescriptor.ofVoid(ADDRESS, ADDRESS));
         enumeratePlugins =
                 b.bind("ireeCompilerEnumeratePlugins", FunctionDescriptor.ofVoid(ADDRESS, ADDRESS));
+        setupGlobalCL =
+                b.bind(
+                        "ireeCompilerSetupGlobalCL",
+                        FunctionDescriptor.ofVoid(JAVA_INT, ADDRESS, ADDRESS, JAVA_BOOLEAN));
 
         try {
             apiVersion = (int) getApiVersion.invokeExact();
@@ -222,6 +230,46 @@ public final class IreeCompilerLibrary {
     /** {@code ireeCompilerGetRevision()}: the IREE source revision, possibly empty. */
     public String revision() {
         return revision;
+    }
+
+    /**
+     * Applies process-wide compiler options (LLVM {@code llvm::cl} options such as {@code
+     * --iree-hal-memoization=false}) with {@code ireeCompilerSetupGlobalCL}. Session flags cannot
+     * set these. They are process-wide: the first non-empty call fixes them for the process, and a
+     * later call with different flags is refused. An empty list does nothing.
+     *
+     * @throws IreeCompilerException if different global flags were already applied
+     */
+    public synchronized void setGlobalFlags(List<String> flags) {
+        List<String> wanted = List.copyOf(flags);
+        if (wanted.isEmpty()) {
+            return;
+        }
+        if (globalFlags != null) {
+            if (!globalFlags.equals(wanted)) {
+                throw new IreeCompilerException(
+                        "IREE global compiler flags are process-wide and already set to "
+                                + globalFlags
+                                + "; cannot change them to "
+                                + wanted);
+            }
+            return;
+        }
+        List<String> argv = new ArrayList<>();
+        argv.add("jota-iree");
+        argv.addAll(wanted);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment args = arena.allocate(ADDRESS, argv.size());
+            for (int i = 0; i < argv.size(); i++) {
+                args.setAtIndex(ADDRESS, i, arena.allocateFrom(argv.get(i)));
+            }
+            setupGlobalCL.invokeExact(
+                    argv.size(), args, arena.allocateFrom("jota"), false);
+            restoreSignalHandlers();
+        } catch (Throwable t) {
+            throw new IreeCompilerException("IREE global compiler flags " + wanted + " failed", t);
+        }
+        globalFlags = wanted;
     }
 
     /** HAL target backends compiled into this library, e.g. {@code llvm-cpu}, {@code vmvx}. */
