@@ -353,27 +353,23 @@ public class QuantTest {
     }
 
     /**
-     * The fifth bit adds no iota and no concatenate: Q5_K planes have as many concatenates as Q4_K
-     * planes (the shared 6-bit scale unpack) and no iota.
+     * The K-quant planes have no concatenate and no iota: the scale unpack merges its halves with
+     * constant masks, and the fifth bit is a constant shift.
      */
     @org.junit.jupiter.api.Test
-    void q5kPlanesAddNoConcatenateOrIota() {
-        String[] text = new String[2];
-        Quant.Format[] formats = {Quant.Format.Q4_K, Quant.Format.Q5_K};
-        for (int k = 0; k < 2; k++) {
+    void kQuantPlanesHaveNoConcatenateOrIota() {
+        for (Quant.Format f : new Quant.Format[] {Quant.Format.Q4_K, Quant.Format.Q5_K}) {
             HloModule m = new HloModule();
             HloFunction fn = m.function("main");
-            TensorType st = Quant.storage(formats[k], 8, 512);
+            TensorType st = Quant.storage(f, 8, 512);
             var b = fn.body();
-            fn.returns(Quant.planes(b, formats[k], fn.arg("w", st))[1]);
-            text[k] = com.qxotic.jota.stablehlo.text.MlirPrinter.print(m.build());
+            fn.returns(Quant.planes(b, f, fn.arg("w", st))[1]);
+            String text = com.qxotic.jota.stablehlo.text.MlirPrinter.print(m.build());
+            org.junit.jupiter.api.Assertions.assertEquals(
+                    0, count(text, "stablehlo.concatenate"), f + " planes concatenate");
+            org.junit.jupiter.api.Assertions.assertFalse(
+                    text.contains("stablehlo.iota"), f + " planes use iota");
         }
-        org.junit.jupiter.api.Assertions.assertEquals(
-                count(text[0], "stablehlo.concatenate"),
-                count(text[1], "stablehlo.concatenate"),
-                "Q5_K planes concatenate more than Q4_K planes");
-        org.junit.jupiter.api.Assertions.assertFalse(
-                text[1].contains("stablehlo.iota"), "Q5_K planes use iota");
     }
 
     private static int count(String text, String op) {
