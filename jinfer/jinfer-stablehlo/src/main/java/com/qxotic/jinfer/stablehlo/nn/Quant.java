@@ -349,13 +349,21 @@ public final class Quant {
     // Per-block values (f16 scales, unpacked 6-bit scales) go through an optimization_barrier:
     // computed once per block, not re-derived for every element of a fused decode loop.
 
+    /**
+     * Bound to false, the per-block values are not put behind an optimization_barrier (the gate
+     * stays). XLA wants the barrier; IREE splits every tiled-projection iteration at it into two
+     * command buffers with a blocking host wait between them (29k waits per Qwen4-35B decode
+     * token), and then copies the whole loop accumulator each iteration. Default true.
+     */
+    public static final ScopedValue<Boolean> SCALE_BARRIERS = ScopedValue.newInstance();
+
     /** Per-block values behind an optimization_barrier, each first gated ({@link #gated}). */
     private static List<Value> perBlock(HloBuilder b, Value gate, Value... values) {
         Value[] v = values.clone();
         for (int i = 0; i < v.length; i++) {
             v[i] = gated(b, gate, v[i]);
         }
-        return b.optimizationBarrier(v);
+        return SCALE_BARRIERS.orElse(true) ? b.optimizationBarrier(v) : List.of(v);
     }
 
     /** {@code gate ? 0 : v}; {@code v} when {@code gate} is null. */

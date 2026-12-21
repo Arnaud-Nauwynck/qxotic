@@ -175,6 +175,36 @@ public class QuantTest {
     @ParameterizedTest
     @EnumSource(
             value = Quant.Format.class,
+            names = {"Q8_0", "Q4_K", "Q6_K"})
+    void scaleBarriersCanBeDropped(Quant.Format f) throws Exception {
+        long[] logical = {2, 3, 2L * f.elementsPerBlock()};
+        long blocks = 6 * logical[2] / f.elementsPerBlock();
+        byte[] raw = randomBlocks(f, blocks, new Random(11));
+        TensorType st = Quant.storage(f, logical);
+        float[][] outs = new float[2][];
+        String[] text = new String[2];
+        for (int k = 0; k < 2; k++) {
+            HloModule m = new HloModule();
+            HloFunction fn = m.function("main");
+            boolean barriers = k == 0;
+            java.util.function.Supplier<com.qxotic.jota.stablehlo.ir.Value> mk =
+                    () -> Quant.dequant(fn.body(), f, fn.arg("w", st));
+            fn.returns(ScopedValue.where(Quant.SCALE_BARRIERS, barriers).call(mk::get));
+            Program p = m.build();
+            text[k] = com.qxotic.jota.stablehlo.text.MlirPrinter.print(p);
+            outs[k] =
+                    Hlo.toFloats(
+                            Hlo.run(p, "main", Tensor.of(new DenseElementsAttr(st, raw, false)))
+                                    .get(0));
+        }
+        org.junit.jupiter.api.Assertions.assertTrue(text[0].contains("optimization_barrier"));
+        org.junit.jupiter.api.Assertions.assertFalse(text[1].contains("optimization_barrier"));
+        assertArrayEquals(outs[0], outs[1]);
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = Quant.Format.class,
             names = {"F32", "F16", "BF16"},
             mode = EnumSource.Mode.EXCLUDE)
     void storageKeepsTheGgufBytes(Quant.Format f) {
