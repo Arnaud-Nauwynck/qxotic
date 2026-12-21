@@ -30,6 +30,7 @@ import com.qxotic.jinfer.stablehlo.models.qwen35.PrismRotation;
 import com.qxotic.jinfer.stablehlo.models.qwen35.Qwen35HloCheckpoints;
 import com.qxotic.jinfer.stablehlo.models.qwen35.Qwen35HloExporter;
 import com.qxotic.jinfer.stablehlo.models.qwen4exp.Qwen4ExpHloExporter;
+import com.qxotic.jinfer.stablehlo.nn.Qsa;
 import com.qxotic.jinfer.stablehlo.nn.Quant;
 import com.qxotic.jinfer.stablehlo.program.ExportedModel;
 import com.qxotic.jinfer.stablehlo.program.KvCheckpoints;
@@ -175,6 +176,10 @@ public final class HloExports {
         // on the device, see Quant#SCALE_BARRIERS); XLA exports keep them.
         boolean barriers = !"1".equals(System.getenv("JINFER_NO_SCALE_BARRIERS"));
         ScopedValue.Carrier c = ScopedValue.where(Quant.SCALE_BARRIERS, barriers);
+        // JINFER_QSA_STABLE_TIES=1: Qsa.select as a stable top-k (no tie replay loop)
+        if ("1".equals(System.getenv("JINFER_QSA_STABLE_TIES"))) {
+            c = c.where(Qsa.TIE_REPLAY, false);
+        }
         if (s.weights() == WeightMode.RAW_FUSED) {
             c = c.where(WeightValues.FUSED_DECODE, true);
         }

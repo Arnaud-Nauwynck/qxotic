@@ -4,6 +4,7 @@ import static com.qxotic.jinfer.stablehlo.testing.Hlo.f32;
 import static com.qxotic.jinfer.stablehlo.testing.Hlo.i32;
 import static com.qxotic.jinfer.stablehlo.testing.Hlo.toFloats;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.qxotic.jinfer.stablehlo.build.HloFunction;
@@ -51,6 +52,56 @@ class Qwen4ExpHeapSelectTest {
         assertTrue(differsFromStable > 0, "no case where a stable top-k keeps other pools");
         // no tie at the cut in any row: the stable top-k path, the same sets
         check(new Case(3, 20, 6, 0, 8), false);
+    }
+
+    /**
+     * With {@link Qsa#TIE_REPLAY} unset, the select is the stable top-k: no {@code stablehlo.while}
+     * in the program, and the kept sets are the stable top-k sets, ties included.
+     */
+    @Test
+    void stableSelectHasNoLoopAndKeepsTheStableTopK() {
+        int t = 3, p = 13, k = 4;
+        Random r = new Random(1);
+        float[] score = new float[t * p];
+        int[] visible = {p - 2, p - 1, p};
+        int[] rank = {100, 101, 102};
+        for (int i = 0; i < t; i++) {
+            for (int j = 0; j < p; j++) {
+                score[i * p + j] = j >= visible[i] ? Float.NEGATIVE_INFINITY
+                        : r.nextInt(3) == 0 ? 0f : 0.25f * (1 + r.nextInt(3));
+            }
+        }
+        HloModule m = new HloModule();
+        HloFunction f = m.function("select");
+        f.returns(
+                java.lang.ScopedValue.where(Qsa.TIE_REPLAY, false)
+                        .call(
+                                () ->
+                                        Qsa.select(
+                                                f.body(),
+                                                f.arg("score", TensorType.of(FloatType.F32, t, p)),
+                                                f.arg("visible", TensorType.of(IntegerType.I32, t)),
+                                                f.arg("rank", TensorType.of(IntegerType.I32, t)),
+                                                k,
+                                                50)));
+        Program program = m.build();
+        Hlo.assertRoundTrips(program);
+        String text = com.qxotic.jota.stablehlo.text.MlirPrinter.print(program);
+        assertFalse(text.contains("stablehlo.while"), "stable select has a loop");
+        float[] out =
+                toFloats(
+                        Hlo.run(program, "select", f32(score, t, p), i32(visible, t), i32(rank, t))
+                                .get(0));
+        for (int i = 0; i < t; i++) {
+            float[] row = Arrays.copyOfRange(score, i * p, (i + 1) * p);
+            int[] want = stableTopK(row, visible[i], k);
+            int[] got = new int[k];
+            for (int j = 0; j < k; j++) {
+                got[j] = (int) out[i * k + j];
+            }
+            Arrays.sort(got);
+            assertArrayEquals(want, got, "row " + i);
+        }
     }
 
     /** Returns how many rows a stable top-k would get wrong. */

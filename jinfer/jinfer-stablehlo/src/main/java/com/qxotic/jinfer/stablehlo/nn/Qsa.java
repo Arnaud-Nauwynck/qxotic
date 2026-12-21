@@ -234,6 +234,11 @@ public final class Qsa {
         long t = HloBuilder.dims(score)[0];
         long pools = HloBuilder.dims(score)[1];
         HloBuilder.TopK top = b.topK(score, budget);
+        if (!TIE_REPLAY.orElse(true)) {
+            // the stable top-k: no loop, no readback on IREE; ties at the cut may keep other pools
+            // than the Java model's heap (see TIE_REPLAY)
+            return top.indices();
+        }
         // a tie at the cut: more scores ≥ the budget-th largest than the budget
         Value cut = b.reshape(b.sliceAxis(top.values(), 1, budget - 1, budget), t); // [T]
         Value atLeast = b.compare(Cmp.GE, score, b.broadcastInDim(cut, new long[] {0}, t, pools));
@@ -305,6 +310,14 @@ public final class Qsa {
         return b.select(
                 b.broadcastInDim(replay, new long[0], t, budget), replayed.get(1), top.indices());
     }
+
+    /**
+     * Whether {@link #select} replays libstdc++'s heap for the rows with a tie at the cut (the
+     * Java model's choice, default {@code true}). Unset, the select is a stable top-k: no {@code
+     * stablehlo.while}, so IREE needs no per-step readback, but at tied cuts it keeps other pools
+     * than the Java heap, and at Qwen4's real shapes most selections tie (score 0).
+     */
+    public static final ScopedValue<Boolean> TIE_REPLAY = ScopedValue.newInstance();
 
     /** {@code score[:, i]} for a scalar {@code i}: {@code [T]}. */
     private static Value column(HloBuilder b, Value score, Value i, long t) {
