@@ -735,12 +735,18 @@ public final class Quant {
         long[] four = dims(lead, 4);
         Value hiA = b.shiftLeft(b.shiftRightLogical(a, i32(b, four, 6)), i32(b, four, 4));
         Value hiM = b.shiftLeft(b.shiftRightLogical(m, i32(b, four, 6)), i32(b, four, 4));
+        // scales 0..3 are a & 63, 4..7 are (c & 15) | hiA; mins likewise: the two halves are
+        // merged with constant 0/1 masks, not concatenated (no concatenate on the decode path)
         Value sc =
-                b.concatenate(
-                        axis, b.and(a, i32(b, four, 63)), b.or(b.and(c, i32(b, four, 15)), hiA));
+                halvesMerged(
+                        b,
+                        lead,
+                        b.and(a, i32(b, four, 63)),
+                        b.or(b.and(c, i32(b, four, 15)), hiA));
         Value mn =
-                b.concatenate(
-                        axis,
+                halvesMerged(
+                        b,
+                        lead,
                         b.and(m, i32(b, four, 63)),
                         b.or(b.shiftRightLogical(c, i32(b, four, 4)), hiM));
         long[] eight = dims(lead, 8);
@@ -753,6 +759,31 @@ public final class Quant {
                         b.reshape(b.mul(d, b.convert(sc, FloatType.F32)), pairs),
                         b.reshape(b.mul(dmin, b.convert(mn, FloatType.F32)), pairs))
                 .toArray(Value[]::new);
+    }
+
+    /**
+     * {@code [L..., 4]} first half and {@code [L..., 4]} second half, as {@code [L..., 8]} (first
+     * half at 0..3): each half is broadcast to {@code [L..., 2, 4]} and multiplied by a constant
+     * 1/0 (resp. 0/1) mask of shape {@code [2, 1]}, then summed and merged. Exact for small
+     * integers.
+     */
+    private static Value halvesMerged(HloBuilder b, long[] lead, Value first, Value second) {
+        long[] two = dims(lead, 2, 4);
+        long[] map = new long[lead.length + 1];
+        long[] maskMap = {lead.length, lead.length + 1};
+        for (int i = 0; i < lead.length; i++) {
+            map[i] = i;
+        }
+        map[lead.length] = lead.length + 1;
+        Value f = b.broadcastInDim(first, map, two);
+        Value g = b.broadcastInDim(second, map, two);
+        Value m0 =
+                b.broadcastInDim(
+                        b.constantI32(new int[] {1, 0}, 2, 1), maskMap, two);
+        Value m1 =
+                b.broadcastInDim(
+                        b.constantI32(new int[] {0, 1}, 2, 1), maskMap, two);
+        return b.reshape(b.add(b.mul(f, m0), b.mul(g, m1)), dims(lead, 8));
     }
 
     /** Nibble bytes {@code [L..., nb, 128]} → {@code [L..., nb, 4, 2, 32]} (i32). */
