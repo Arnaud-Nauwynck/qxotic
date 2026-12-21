@@ -216,6 +216,11 @@ public final class IreeGraphExecutor implements AutoCloseable {
             sha.update((byte) 0);
             sha.update(String.join("\u0000", compiler.flags()).getBytes(StandardCharsets.UTF_8));
             sha.update((byte) 0);
+            // process-wide options change the program too, so they key the cache as well
+            sha.update(
+                    String.join("\u0000", compiler.globalFlags())
+                            .getBytes(StandardCharsets.UTF_8));
+            sha.update((byte) 0);
             sha.update(compiler.library().revision().getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(sha.digest(), 0, 16);
         } catch (NoSuchAlgorithmException e) {

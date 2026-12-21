@@ -62,12 +62,29 @@ public final class IreeCompiler {
 
     private final IreeCompilerLibrary library;
     private final List<String> flags;
+    private final List<String> globalFlags;
     private final Optional<Path> dumpDir;
 
     public IreeCompiler(IreeCompilerLibrary library, List<String> flags, Optional<Path> dumpDir) {
+        this(library, flags, List.of(), dumpDir);
+    }
+
+    /**
+     * @param flags session flags, set on each compile's session
+     * @param globalFlags process-wide LLVM options, applied once to the library (see {@link
+     *     IreeCompilerLibrary#setGlobalFlags})
+     * @throws IreeCompilerException if different global flags were already applied to the library
+     */
+    public IreeCompiler(
+            IreeCompilerLibrary library,
+            List<String> flags,
+            List<String> globalFlags,
+            Optional<Path> dumpDir) {
         this.library = Objects.requireNonNull(library, "library");
         this.flags = List.copyOf(flags);
+        this.globalFlags = List.copyOf(globalFlags);
         this.dumpDir = Objects.requireNonNull(dumpDir, "dumpDir");
+        library.setGlobalFlags(this.globalFlags);
     }
 
     /**
@@ -84,15 +101,24 @@ public final class IreeCompiler {
                                                 "No IREE compiler library configured: "
                                                         + IreeConfig.installHint()));
         return new IreeCompiler(
-                IreeCompilerLibrary.open(lib), config.compilerFlags(), config.dumpDir());
+                IreeCompilerLibrary.open(lib),
+                config.compilerFlags(),
+                config.compilerGlobalFlags(),
+                config.dumpDir());
     }
 
     public IreeCompilerLibrary library() {
         return library;
     }
 
+    /** The session flags, set on every compile. */
     public List<String> flags() {
         return flags;
+    }
+
+    /** The process-wide LLVM options applied to the library; empty if none configured. */
+    public List<String> globalFlags() {
+        return globalFlags;
     }
 
     /** Compiles MLIR text (StableHLO / CHLO, or VHLO in its textual form) to a {@code .vmfb}. */

@@ -18,6 +18,7 @@ public record IreeConfig(
         String targetBackends,
         String targetCpu,
         List<String> extraFlags,
+        List<String> compilerGlobalFlags,
         Optional<Path> dumpDir,
         Path resolvedCompilerLib,
         Path resolvedRuntimeLib,
@@ -45,6 +46,14 @@ public record IreeConfig(
 
     /** Extra compiler flags, space separated, double quotes group a flag that holds spaces. */
     public static final String COMPILER_FLAGS = "jota.iree.compiler.flags";
+
+    /**
+     * Process-wide compiler options, space separated like {@link #COMPILER_FLAGS}: LLVM {@code
+     * llvm::cl} options that a session rejects, e.g. {@code --iree-hal-memoization=false}. They
+     * are applied once per process, before the first compile, and every later compile in the
+     * process must use the same list. They are part of the {@code .vmfb} cache key.
+     */
+    public static final String COMPILER_GLOBAL_FLAGS = "jota.iree.compiler.global-flags";
 
     /** Directory where every program sent to the compiler, and its output, is dumped. */
     public static final String DUMP_DIR = "jota.iree.dump";
@@ -91,6 +100,7 @@ public record IreeConfig(
                 config.get(TARGET_BACKENDS, DEFAULT_TARGET_BACKENDS),
                 config.get(TARGET_CPU, DEFAULT_TARGET_CPU),
                 config.get(COMPILER_FLAGS).map(IreeConfig::splitFlags).orElse(List.of()),
+                config.get(COMPILER_GLOBAL_FLAGS).map(IreeConfig::splitFlags).orElse(List.of()),
                 config.getPath(DUMP_DIR),
                 resolved,
                 config.getPath(RUNTIME_LIB)
@@ -133,12 +143,18 @@ public record IreeConfig(
                 targetBackends,
                 targetCpu,
                 List.copyOf(all),
+                compilerGlobalFlags,
                 dumpDir,
                 resolvedCompilerLib,
                 resolvedRuntimeLib,
                 driver,
                 format,
                 stableHloVersion);
+    }
+
+    /** Process-wide compiler options configured with {@link #COMPILER_GLOBAL_FLAGS}. */
+    public List<String> compilerGlobalFlags() {
+        return compilerGlobalFlags;
     }
 
     /** Compiler flags selecting the target, followed by the user's extra flags. */
