@@ -250,7 +250,7 @@ public final class Quant {
 
     /** The formats {@link #planes} decodes. */
     public static boolean hasPlanes(Format f) {
-        return f == Format.Q4_K || f == Format.Q6_K;
+        return f == Format.Q4_K || f == Format.Q5_K || f == Format.Q6_K;
     }
 
     /**
@@ -276,6 +276,9 @@ public final class Quant {
         if (f == Format.Q6_K) {
             return q6kPlanes(b, stored, lead);
         }
+        if (f == Format.Q5_K) {
+            return q5kPlanes(b, stored, lead);
+        }
         long[] outDims = Arrays.copyOf(lead, lead.length - 1);
         long groups = lead[lead.length - 1] * 4;
         long[] ps = dims(outDims, groups, 32);
@@ -294,6 +297,60 @@ public final class Quant {
             planes[h] =
                     b.sub(
                             b.mul(b.convert(nib, FloatType.F32), expand(b, sc, ps)),
+                            expand(b, mn, ps));
+        }
+        return planes;
+    }
+
+    /**
+     * Q5_K planes: the Q4_K planes with the fifth bit added. Element {@code (g, h, e)} of block
+     * {@code b} is plane {@code h}, group {@code g} ({@code P = 4b + g}), lane {@code e}: its
+     * nibble (low for {@code h = 0}, high for {@code h = 1}) plus {@code 16} times bit {@code 2g +
+     * h} of {@code qh[e]}. The bit is a shift by a per-group constant ({@code [4, 1]}, broadcast
+     * over the block and lanes: no iota, no concatenate), of the i8 {@code qh} broadcast over the
+     * four groups: the decode stays a bit-extend.
+     */
+    private static Value[] q5kPlanes(HloBuilder b, Value stored, long[] lead) {
+        long[] outDims = Arrays.copyOf(lead, lead.length - 1);
+        long[] ps = dims(outDims, lead[lead.length - 1] * 4, 32);
+        long[] small = dims(outDims, lead[lead.length - 1] * 4);
+        Value[] dm = scalesAndMins(b, stored, lead, null); // [lead..., 4, 2] each
+        int hAxis = lead.length + 1;
+        Value q = b.reshape(bytes(b, stored, 48, 176), ps); // i8, the nibbles
+        // qh[32] of each block, broadcast over its four groups: [lead..., 4, 32] → ps
+        long[] map = new long[lead.length + 1];
+        for (int i = 0; i < lead.length; i++) {
+            map[i] = i;
+        }
+        map[lead.length] = lead.length + 1;
+        Value qh =
+                b.reshape(
+                        b.broadcastInDim(
+                                bytes(b, stored, 16, 48), map, dims(lead, 4, 32)),
+                        ps);
+        Value[] planes = new Value[2];
+        for (int h = 0; h < 2; h++) {
+            Value nib =
+                    h == 0
+                            ? b.and(q, b.splatLike(q, 15))
+                            : b.shiftRightLogical(q, b.splatLike(q, 4));
+            Value shift =
+                    b.reshape(
+                            b.broadcastInDim(
+                                    b.convert(
+                                            b.constantI32(
+                                                    new int[] {h, 2 + h, 4 + h, 6 + h}, 4, 1),
+                                            IntegerType.I8),
+                                    new long[] {lead.length, lead.length + 1},
+                                    dims(lead, 4, 32)),
+                            ps);
+            Value bit = b.and(b.shiftRightLogical(qh, shift), b.splatLike(qh, 1));
+            Value full = b.or(nib, b.shiftLeft(bit, b.splatLike(bit, 4)));
+            Value sc = b.reshape(b.sliceAxis(dm[0], hAxis, h, h + 1), small);
+            Value mn = b.reshape(b.sliceAxis(dm[1], hAxis, h, h + 1), small);
+            planes[h] =
+                    b.sub(
+                            b.mul(b.convert(full, FloatType.F32), expand(b, sc, ps)),
                             expand(b, mn, ps));
         }
         return planes;
