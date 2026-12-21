@@ -187,7 +187,7 @@ class WeightValuesTest {
     @ParameterizedTest
     @EnumSource(
             value = Quant.Format.class,
-            names = {"Q4_K", "Q6_K"})
+            names = {"Q4_K", "Q5_K", "Q6_K"})
     void fusedExpertLoopMatchesTheDecodedLoop(Quant.Format f) {
         int tokens = 6, k = 2, experts = 4, dim = 256, fe = 512;
         Random r = new Random(21);

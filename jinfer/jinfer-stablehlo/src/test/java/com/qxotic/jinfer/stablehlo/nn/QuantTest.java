@@ -266,7 +266,7 @@ public class QuantTest {
     @ParameterizedTest
     @EnumSource(
             value = Quant.Format.class,
-            names = {"Q4_K", "Q6_K"})
+            names = {"Q4_K", "Q5_K", "Q6_K"})
     void planesProductMatchesDequantThenDot(Quant.Format f) {
         long out = 48, in = 2 * 256;
         int rows = 3;
@@ -310,7 +310,7 @@ public class QuantTest {
     @ParameterizedTest
     @EnumSource(
             value = Quant.Format.class,
-            names = {"Q4_K", "Q6_K"})
+            names = {"Q4_K", "Q5_K", "Q6_K"})
     void batchedPlanesMatchDequantThenBatchedDot(Quant.Format f) {
         long g = 3, out = 4, in = 512, rows = 2;
         Random r = new Random(13);
@@ -350,6 +350,38 @@ public class QuantTest {
                                     .get(0));
         }
         Hlo.assertClose(y[0], y[1], 1e-4, 1e-4);
+    }
+
+    /**
+     * The fifth bit adds no iota and no concatenate: Q5_K planes have as many concatenates as Q4_K
+     * planes (the shared 6-bit scale unpack) and no iota.
+     */
+    @org.junit.jupiter.api.Test
+    void q5kPlanesAddNoConcatenateOrIota() {
+        String[] text = new String[2];
+        Quant.Format[] formats = {Quant.Format.Q4_K, Quant.Format.Q5_K};
+        for (int k = 0; k < 2; k++) {
+            HloModule m = new HloModule();
+            HloFunction fn = m.function("main");
+            TensorType st = Quant.storage(formats[k], 8, 512);
+            var b = fn.body();
+            fn.returns(Quant.planes(b, formats[k], fn.arg("w", st))[1]);
+            text[k] = com.qxotic.jota.stablehlo.text.MlirPrinter.print(m.build());
+        }
+        org.junit.jupiter.api.Assertions.assertEquals(
+                count(text[0], "stablehlo.concatenate"),
+                count(text[1], "stablehlo.concatenate"),
+                "Q5_K planes concatenate more than Q4_K planes");
+        org.junit.jupiter.api.Assertions.assertFalse(
+                text[1].contains("stablehlo.iota"), "Q5_K planes use iota");
+    }
+
+    private static int count(String text, String op) {
+        int n = 0;
+        for (int i = text.indexOf(op); i >= 0; i = text.indexOf(op, i + 1)) {
+            n++;
+        }
+        return n;
     }
 
     /** The Q6_K planes have no concatenate and no i32 iota: the IREE bit-extend form. */
