@@ -17,9 +17,11 @@ import com.qxotic.jota.runtime.xla.pjrt.PjrtDevice;
 import com.qxotic.jota.runtime.xla.pjrt.PjrtLoadedExecutable;
 import com.qxotic.jota.stablehlo.ir.Value;
 import com.qxotic.jota.stablehlo.type.FloatType;
+import com.qxotic.jota.stablehlo.type.IntegerType;
 import com.qxotic.jota.stablehlo.type.TensorType;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.List;
 import java.util.Random;
 import java.util.function.BiFunction;
@@ -51,6 +53,18 @@ class QuantXlaBench {
                     arena.allocate(raw.length, 64).copyFrom(MemorySegment.ofArray(raw));
             MemorySegment f32 = arena.allocate(4L * N * K, 64);
             MemorySegment x = arena.allocate(4L * K, 64);
+            // non-zero x and bf16 weights: the printed sum must agree between plugins
+            Random rnd = new Random(2);
+            for (long i = 0; i < K; i++) {
+                x.setAtIndex(ValueLayout.JAVA_FLOAT, i, rnd.nextFloat() - 0.5f);
+            }
+            MemorySegment bf16 = arena.allocate(2L * N * K, 64);
+            for (long i = 0; i < (long) N * K; i++) {
+                bf16.setAtIndex(
+                        ValueLayout.JAVA_SHORT,
+                        i,
+                        (short) (Float.floatToRawIntBits(rnd.nextFloat() - 0.5f) >>> 16));
+            }
             PjrtBuffer wRaw =
                     client.bufferFromHost(
                             rawSeg, PjrtBufferType.S8, Quant.storage(f, N, K).dims(), device);
@@ -61,7 +75,6 @@ class QuantXlaBench {
             TensorType rawT = Quant.storage(f, N, K);
             TensorType f32T = TensorType.of(FloatType.F32, N, K);
             time(api, client, device, "f32 dot", f32T, wF32, xb, (b, w) -> w, true);
-            MemorySegment bf16 = arena.allocate(2L * N * K, 64);
             PjrtBuffer wBf16 =
                     client.bufferFromHost(bf16, PjrtBufferType.BF16, new long[] {N, K}, device);
             time(
@@ -73,6 +86,23 @@ class QuantXlaBench {
                     wBf16,
                     xb,
                     (b, w) -> w,
+                    true);
+            MemorySegment s8 = arena.allocate((long) N * K, 64);
+            for (long i = 0; i < (long) N * K; i++) {
+                s8.set(ValueLayout.JAVA_BYTE, i, (byte) rnd.nextInt());
+            }
+            time(
+                    api,
+                    client,
+                    device,
+                    "s8 * s8 -> f32 dot",
+                    TensorType.of(IntegerType.I8, N, K),
+                    client.bufferFromHost(s8, PjrtBufferType.S8, new long[] {N, K}, device),
+                    xb,
+                    (b, w) -> {
+                        Value f32w = b.convert(w, FloatType.F32);
+                        return b.mul(f32w, f32w);
+                    },
                     true);
             time(api, client, device, "dequant + dot", rawT, wRaw, xb, deq(f), true);
             time(
@@ -226,18 +256,23 @@ class QuantXlaBench {
                         code, XlaPrograms.PJRT_FORMAT, CompileOptions.singleDevice(device.id()))) {
             List<PjrtBuffer> args = List.of(w, x);
             exe.execute(args).forEach(PjrtBuffer::close);
+            double sum = 0;
             long t0 = System.nanoTime();
             for (int i = 0; i < RUNS; i++) {
                 try (Arena a = Arena.ofConfined()) {
                     for (PjrtBuffer out : exe.execute(args)) {
-                        out.toHost(a);
+                        MemorySegment y = out.toHost(a);
+                        sum = 0;
+                        for (long j = 0; j < y.byteSize() / 4; j++) {
+                            sum += y.getAtIndex(ValueLayout.JAVA_FLOAT, j);
+                        }
                         out.close();
                     }
                 }
             }
             System.out.printf(
-                    "xla q4_k %dx%d %-26s %8.2f ms%n",
-                    N, K, label, (System.nanoTime() - t0) / 1e6 / RUNS);
+                    "xla q4_k %dx%d %-26s %8.2f ms  sum %.6g%n",
+                    N, K, label, (System.nanoTime() - t0) / 1e6 / RUNS, sum);
         }
     }
 }
