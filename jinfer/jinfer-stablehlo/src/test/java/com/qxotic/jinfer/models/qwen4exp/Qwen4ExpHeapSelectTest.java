@@ -67,8 +67,10 @@ class Qwen4ExpHeapSelectTest {
         int[] rank = {100, 101, 102};
         for (int i = 0; i < t; i++) {
             for (int j = 0; j < p; j++) {
-                score[i * p + j] = j >= visible[i] ? Float.NEGATIVE_INFINITY
-                        : r.nextInt(3) == 0 ? 0f : 0.25f * (1 + r.nextInt(3));
+                score[i * p + j] =
+                        j >= visible[i]
+                                ? Float.NEGATIVE_INFINITY
+                                : r.nextInt(3) == 0 ? 0f : 0.25f * (1 + r.nextInt(3));
             }
         }
         HloModule m = new HloModule();
