@@ -19,6 +19,7 @@ import com.qxotic.jota.runtime.xla.XlaPlugin;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.util.Arrays;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -77,7 +78,7 @@ class Qwen4ExpRealQsaXlaTest {
                         media
                                 ? new Qwen4ExpHloExporter.Options(CONTEXT, 32, 1).withMedia(4)
                                 : new Qwen4ExpHloExporter.Options(CONTEXT, 32, 1));
-        int[] counts = new int[3]; // exact ties, near ties, selections
+        int[] counts = new int[4]; // exact ties, near ties, selections, stable set differs
         double[] minMargin = {Double.MAX_VALUE};
         int vocab = c.vocabularySize();
         java.util.Random random = new java.util.Random(7);
@@ -92,6 +93,9 @@ class Qwen4ExpRealQsaXlaTest {
                                 return;
                             }
                             counts[2]++;
+                            if (!sameSet(state.score, width, budget)) {
+                                counts[3]++;
+                            }
                             float[] sorted = Arrays.copyOf(state.score, width);
                             Arrays.sort(sorted);
                             int cut = width - budget; // ascending: kept from here
@@ -144,17 +148,35 @@ class Qwen4ExpRealQsaXlaTest {
                         "qwen4exp real-qsa"
                                 + (media ? " media" : "")
                                 + ": worst %.2e; %d selections, %d exact ties, %d near"
-                                + " ties, min relative margin %.2e%n",
+                                + " ties, min relative margin %.2e; a stable top-k keeps other"
+                                + " pools in %d%n",
                         worst,
                         counts[2],
                         counts[0],
                         counts[1],
-                        minMargin[0]);
+                        minMargin[0],
+                        counts[3]);
                 assertTrue(counts[2] > 0, "no selection past the dense prefix");
                 assertTrue(counts[0] > 0, "no tie at the cut: the replay is not exercised");
                 assertTrue(strict < 1e-3, "logits before the first tie at the cut: " + strict);
                 assertTrue(worst < 1e-3, "logits past the dense prefix, ties included: " + worst);
             }
         }
+    }
+
+    /** Whether a stable top-k (ties to the lower index) keeps the pools the Java heap keeps. */
+    private static boolean sameSet(float[] score, int width, int budget) {
+        int[] heap = new int[budget];
+        Qwen4ExpTopK.select(score, width, budget, heap);
+        Arrays.sort(heap);
+        int[] stable =
+                IntStream.range(0, width)
+                        .boxed()
+                        .sorted((a, b) -> Float.compare(score[b], score[a]))
+                        .limit(budget)
+                        .mapToInt(Integer::intValue)
+                        .sorted()
+                        .toArray();
+        return Arrays.equals(heap, stable);
     }
 }
