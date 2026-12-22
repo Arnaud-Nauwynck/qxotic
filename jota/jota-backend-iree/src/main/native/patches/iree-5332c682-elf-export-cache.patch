@@ -1,0 +1,85 @@
+diff --git a/runtime/src/iree/hal/local/loaders/embedded_elf_loader.c b/runtime/src/iree/hal/local/loaders/embedded_elf_loader.c
+index e4050f1..1fe46b2 100644
+--- a/runtime/src/iree/hal/local/loaders/embedded_elf_loader.c
++++ b/runtime/src/iree/hal/local/loaders/embedded_elf_loader.c
+@@ -22,6 +22,9 @@
+ // iree_hal_elf_executable_t
+ //===----------------------------------------------------------------------===//
+ 
++// Slots of the name -> export ordinal cache. Power of two.
++#define IREE_HAL_ELF_EXPORT_CACHE_SLOTS 1024
++
+ typedef struct iree_hal_elf_executable_t {
+   iree_hal_local_executable_t base;
+ 
+@@ -36,6 +39,12 @@ typedef struct iree_hal_elf_executable_t {
+     const iree_hal_executable_library_header_t** header;
+     const iree_hal_executable_library_v0_t* v0;
+   } library;
++
++  // Export lookup cache: slot = hash(name) -> export ordinal + 1 (0 = empty).
++  // The VM resolves every recorded dispatch by name, and the library lookup is
++  // a linear strcmp over all exports. A hit is always verified against the
++  // export name, so a stale or racing entry only costs the linear search.
++  uint32_t export_cache[IREE_HAL_ELF_EXPORT_CACHE_SLOTS];
+ } iree_hal_elf_executable_t;
+ 
+ static const iree_hal_local_executable_vtable_t iree_hal_elf_executable_vtable;
+@@ -122,6 +131,7 @@ static iree_status_t iree_hal_elf_executable_create(
+       iree_allocator_malloc(host_allocator, total_size, (void**)&executable));
+   iree_hal_local_executable_initialize(&iree_hal_elf_executable_vtable,
+                                        host_allocator, &executable->base);
++  memset(executable->export_cache, 0, sizeof(executable->export_cache));
+ 
+   // Copy executable constants so we own them.
+   if (executable_params->constant_count > 0) {
+@@ -250,13 +260,47 @@ static iree_status_t iree_hal_elf_executable_export_parameters(
+       executable->library.v0, export_ordinal, capacity, out_parameters);
+ }
+ 
++static uint32_t iree_hal_elf_export_name_hash(iree_string_view_t name) {
++  // FNV-1a over the name bytes.
++  uint32_t hash = 2166136261u;
++  for (iree_host_size_t i = 0; i < name.size; ++i) {
++    hash ^= (uint8_t)name.data[i];
++    hash *= 16777619u;
++  }
++  return hash;
++}
++
+ static iree_status_t iree_hal_elf_executable_lookup_export_by_name(
+     iree_hal_executable_t* base_executable, iree_string_view_t name,
+     iree_hal_executable_function_t* out_export_ordinal) {
+   iree_hal_elf_executable_t* executable =
+       (iree_hal_elf_executable_t*)base_executable;
+-  return iree_hal_executable_library_lookup_export_by_name(
+-      executable->library.v0, name, out_export_ordinal);
++  const iree_hal_executable_library_v0_t* library = executable->library.v0;
++
++  // Cache probe: verify the cached ordinal against the export name.
++  const uint32_t slot = iree_hal_elf_export_name_hash(name) &
++                        (IREE_HAL_ELF_EXPORT_CACHE_SLOTS - 1);
++  const uint32_t cached =
++      __atomic_load_n(&executable->export_cache[slot], __ATOMIC_RELAXED);
++  if (cached != 0) {
++    const uint32_t ordinal = cached - 1;
++    if (ordinal < library->exports.count && library->exports.names &&
++        library->exports.names[ordinal] &&
++        iree_string_view_equal(
++            iree_make_cstring_view(library->exports.names[ordinal]), name)) {
++      *out_export_ordinal = iree_hal_executable_function_from_index(ordinal);
++      return iree_ok_status();
++    }
++  }
++
++  iree_status_t status = iree_hal_executable_library_lookup_export_by_name(
++      library, name, out_export_ordinal);
++  if (iree_status_is_ok(status) && out_export_ordinal->value < UINT32_MAX) {
++    __atomic_store_n(&executable->export_cache[slot],
++                     (uint32_t)out_export_ordinal->value + 1,
++                     __ATOMIC_RELAXED);
++  }
++  return status;
+ }
+ 
+ static iree_status_t iree_hal_elf_executable_lookup_global_by_name(
