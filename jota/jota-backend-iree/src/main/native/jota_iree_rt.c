@@ -5,9 +5,11 @@
 // take or return small structs by value (FFM can call those too, but pointer forms keep the
 // binding simple and independent of struct-passing ABI details).
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "iree/async/util/proactor_pool.h"
+#include "iree/base/tooling/flags.h"
 #include "iree/runtime/api.h"
 
 // Version of this shim's helper ABI, bumped on any change below. 2: buffer_view_import and
@@ -34,8 +36,32 @@ int jota_iree_rt_status_code(iree_status_t status) {
 
 void jota_iree_rt_free(void* ptr) { iree_allocator_free(iree_allocator_system(), ptr); }
 
+// Experiment hook (qxotic-chi.9): IREE runtime flags from the environment variable
+// JOTA_IREE_RT_FLAGS, space separated, e.g. "--task_worker_spin_us=50 --task_topology_group_count=4".
+// The local-task driver reads its task topology and worker spin from these process-wide flags when
+// it creates its device, so they must be parsed before iree_runtime_instance_create.
+static iree_status_t jota_iree_rt_parse_env_flags(void) {
+  const char* spec = getenv("JOTA_IREE_RT_FLAGS");
+  if (!spec || !*spec) return iree_ok_status();
+  char* copy = strdup(spec);
+  if (!copy) return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "strdup");
+  char* argv_storage[64];
+  int argc = 0;
+  argv_storage[argc++] = "jota_iree_rt";
+  for (char* tok = strtok(copy, " "); tok && argc < 63; tok = strtok(NULL, " ")) {
+    argv_storage[argc++] = tok;
+  }
+  argv_storage[argc] = NULL;
+  char** argv = argv_storage;
+  iree_status_t status =
+      iree_flags_parse(IREE_FLAGS_PARSE_MODE_UNDEFINED_OK, &argc, &argv);
+  free(copy);
+  return status;
+}
+
 // Instance with all compiled-in drivers registered.
 iree_status_t jota_iree_rt_instance_create(iree_runtime_instance_t** out_instance) {
+  IREE_RETURN_IF_ERROR(jota_iree_rt_parse_env_flags());
   iree_runtime_instance_options_t options;
   iree_runtime_instance_options_initialize(&options);
   iree_runtime_instance_options_use_all_available_drivers(&options);
