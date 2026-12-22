@@ -312,8 +312,8 @@ public final class Qsa {
     }
 
     /**
-     * Whether {@link #select} replays libstdc++'s heap for the rows with a tie at the cut (the
-     * Java model's choice, default {@code true}). Unset, the select is a stable top-k: no {@code
+     * Whether {@link #select} replays libstdc++'s heap for the rows with a tie at the cut (the Java
+     * model's choice, default {@code true}). Unset, the select is a stable top-k: no {@code
      * stablehlo.while}, so IREE needs no per-step readback, but at tied cuts it keeps other pools
      * than the Java heap, and at Qwen4's real shapes most selections tie (score 0).
      */

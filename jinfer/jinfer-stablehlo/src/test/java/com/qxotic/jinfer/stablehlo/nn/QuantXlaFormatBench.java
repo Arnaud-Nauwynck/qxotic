@@ -80,8 +80,12 @@ class QuantXlaFormatBench {
                             if (otherSubnormal < 8) {
                                 System.out.printf(
                                         "fmt-sample %s i=%d blk=%d within=%d exp=%g act=%g%n",
-                                        f, i, i / f.elementsPerBlock(),
-                                        i % f.elementsPerBlock(), expected[i], actual[i]);
+                                        f,
+                                        i,
+                                        i / f.elementsPerBlock(),
+                                        i % f.elementsPerBlock(),
+                                        expected[i],
+                                        actual[i]);
                             }
                             otherSubnormal++;
                         }
@@ -105,10 +109,10 @@ class QuantXlaFormatBench {
         MemorySegment src = arena.allocate(raw.length, 64).copyFrom(MemorySegment.ofArray(raw));
         MemorySegment dst = arena.allocate(4 * n, 64);
         MemoryView<MemorySegment> sv = Views.wrap(src, QuantTest.dataType(f), Shape.flat(blocks));
-        MemoryView<MemorySegment> dv = Views.wrap(dst, com.qxotic.jota.DataType.FP32, Shape.flat(n));
+        MemoryView<MemorySegment> dv =
+                Views.wrap(dst, com.qxotic.jota.DataType.FP32, Shape.flat(n));
         Convert.copyToF32(sv, 0, dv, 0, Math.toIntExact(n));
-        MemorySegment.copy(
-                dst, java.lang.foreign.ValueLayout.JAVA_FLOAT, 0, out, 0, out.length);
+        MemorySegment.copy(dst, java.lang.foreign.ValueLayout.JAVA_FLOAT, 0, out, 0, out.length);
         return out;
     }
 
@@ -166,7 +170,10 @@ class QuantXlaFormatBench {
         }
     }
 
-    /** Decode alone (returns {@code [N,K]}), or decode then GEMV with {@code x [1,K]} ({@code [1,N]}). */
+    /**
+     * Decode alone (returns {@code [N,K]}), or decode then GEMV with {@code x [1,K]} ({@code
+     * [1,N]}).
+     */
     private static PjrtLoadedExecutable compile(
             PjrtApi api,
             PjrtClient client,
@@ -182,7 +189,9 @@ class QuantXlaFormatBench {
         Value dense = Quant.dequant(b, f, wv);
         if (gemv) {
             Value x1 = b.reshape(xv, K);
-            Value y = b.dotGeneral(dense, x1, new long[0], new long[0], new long[] {1}, new long[] {0});
+            Value y =
+                    b.dotGeneral(
+                            dense, x1, new long[0], new long[0], new long[] {1}, new long[] {0});
             fn.returns(b.reshape(y, 1, N));
         } else {
             fn.returns(dense);
@@ -192,5 +201,4 @@ class QuantXlaFormatBench {
         return client.compile(
                 code, XlaPrograms.PJRT_FORMAT, CompileOptions.singleDevice(device.id()));
     }
-
 }

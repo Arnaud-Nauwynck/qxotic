@@ -687,7 +687,8 @@ public final class Moe {
                             long[] xd = HloBuilder.dims(xv);
                             Value xr = bb.reshape(bb.take(xv, tileRows), group, tile, xd[1]);
                             Value u = project(bb, up, c.arg(9), expert, xr);
-                            Value g = gate == null ? null : project(bb, gate, c.arg(11), expert, xr);
+                            Value g =
+                                    gate == null ? null : project(bb, gate, c.arg(11), expert, xr);
                             Value h = act.apply(bb, g, u); // [G, Fe, R]
                             Value o = projectDown(bb, down, c.arg(10), expert, h); // [G, D, R]
                             long[] grt = {group, tile, xd[0]};
@@ -734,8 +735,7 @@ public final class Moe {
      * The experts {@code expert} [G] of stack {@code stack} (its stored form) times {@code xr [G,
      * R, D]}: {@code [G, F, R]}, decoded to f32 or contracted as planes.
      */
-    private static Value project(
-            HloBuilder b, Experts e, Value stack, Value expert, Value xr) {
+    private static Value project(HloBuilder b, Experts e, Value stack, Value expert, Value xr) {
         Value rows = b.take(stack, expert);
         return e.hasPlanes()
                 ? Linear.batchedPlanes(b, xr, e.planes(b, rows))
@@ -743,15 +743,19 @@ public final class Moe {
     }
 
     /** As {@link #project} for the down stack, on {@code h [G, Fe, R]}: {@code [G, D, R]}. */
-    private static Value projectDown(
-            HloBuilder b, Experts e, Value stack, Value expert, Value h) {
+    private static Value projectDown(HloBuilder b, Experts e, Value stack, Value expert, Value h) {
         Value rows = b.take(stack, expert);
         if (e.hasPlanes()) {
             return Linear.batchedPlanes(b, b.transpose(h, 0, 2, 1), e.planes(b, rows));
         }
         // [G, D, Fe] · [G, Fe, R] → [G, D, R]
         return b.dotGeneral(
-                e.decode(b, rows), h, new long[] {0}, new long[] {0}, new long[] {2}, new long[] {1});
+                e.decode(b, rows),
+                h,
+                new long[] {0},
+                new long[] {0},
+                new long[] {2},
+                new long[] {1});
     }
 
     private static Value dense(

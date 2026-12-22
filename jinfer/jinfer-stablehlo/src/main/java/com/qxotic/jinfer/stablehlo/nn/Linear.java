@@ -48,11 +48,11 @@ public final class Linear {
      * {@code x · Wᵀ} ({@code x [T, in]}) for a weight given as {@code Quant.planes} ({@code [out,
      * P, 32]} each, {@code n} planes, {@code P = 8·nb / n}, {@code in = 256·nb}): {@code x} viewed
      * as {@code [T, nb, 8/n, n, 32]}, plane {@code h} contracted with its slice {@code h} as a
-     * {@code dot_general} batched over the {@code P} groups of 32 and contracted over the 32 ({@code
-     * [P, out, T]}), the planes added, summed
-     * over {@code P} and transposed to {@code [T, out]}. One batch axis and one contracting axis,
-     * and no reshape of the plane, is what lets IREE fuse the decode into the contraction (with the
-     * mmt4d ukernels off: {@code --iree-llvmcpu-enable-ukernels=none}).
+     * {@code dot_general} batched over the {@code P} groups of 32 and contracted over the 32
+     * ({@code [P, out, T]}), the planes added, summed over {@code P} and transposed to {@code [T,
+     * out]}. One batch axis and one contracting axis, and no reshape of the plane, is what lets
+     * IREE fuse the decode into the contraction (with the mmt4d ukernels off: {@code
+     * --iree-llvmcpu-enable-ukernels=none}).
      */
     public static Value applyPlanes(HloBuilder b, Value x, Value... planes) {
         long[] pd = HloBuilder.dims(planes[0]);

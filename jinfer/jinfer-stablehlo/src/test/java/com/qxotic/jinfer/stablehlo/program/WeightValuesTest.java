@@ -181,8 +181,8 @@ class WeightValuesTest {
 
     /**
      * {@link Moe.Impl#LOOP} under {@code FUSED_DECODE} contracts the expert planes ({@link
-     * Quant#planes}, {@link Linear#batchedPlanes}) instead of decoding each expert to f32: the
-     * same values as the decoded loop.
+     * Quant#planes}, {@link Linear#batchedPlanes}) instead of decoding each expert to f32: the same
+     * values as the decoded loop.
      */
     @ParameterizedTest
     @EnumSource(
@@ -250,17 +250,7 @@ class WeightValuesTest {
             // the loop's decoded expert (one [F, D] f32 per step) exists only without planes
             String text = com.qxotic.jota.stablehlo.text.MlirPrinter.print(p);
             assertEquals(v == 0, text.contains("1x512x256xf32"), f + " fused=" + (v == 1));
-            y[v] =
-                    Hlo.toFloats(
-                            Hlo.run(
-                                            p,
-                                            "main",
-                                            x,
-                                            wts,
-                                            stacks[0],
-                                            stacks[1],
-                                            stacks[2])
-                                    .get(0));
+            y[v] = Hlo.toFloats(Hlo.run(p, "main", x, wts, stacks[0], stacks[1], stacks[2]).get(0));
         }
         Hlo.assertClose(y[0], y[1], 1e-4, 1e-4);
     }

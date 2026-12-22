@@ -257,13 +257,13 @@ public final class Quant {
      * {@code stored} ({@code [L..., out, nb, blockBytes]}, {@code L} any leading batch dims) as
      * planes for a contraction that fuses the decode (IREE, {@code Linear.applyPlanes}, {@code
      * Linear.batchedPlanes}): plane {@code h} is {@code [L..., out, P, 32]} f32, with {@code P = nb
-     * · 8 / n} for {@code n} planes: element {@code [.., r, (8/n)·b + g, e]} of plane {@code h}
-     * is element {@code 32·(g·n + h) + e} of block {@code b}. Q4_K: {@code n = 2} (the low, {@code h = 0}, or high nibble of byte {@code
-     * 32g + e}). Q6_K: {@code n = 4} (see {@link #q6kPlanes}). Each plane is decoded from the i8
-     * bytes by i8 operations only ({@code q & 15}, {@code q >>> 4}), its scales of a lower rank:
-     * IREE clones such a "bit-extend" decode into the contraction's dispatch, so the f32 weight is
-     * never written; an i32 operand of full rank (the {@code iota} shift of {@link #nibble}) or a
-     * reshape between decode and dot stops it.
+     * · 8 / n} for {@code n} planes: element {@code [.., r, (8/n)·b + g, e]} of plane {@code h} is
+     * element {@code 32·(g·n + h) + e} of block {@code b}. Q4_K: {@code n = 2} (the low, {@code h =
+     * 0}, or high nibble of byte {@code 32g + e}). Q6_K: {@code n = 4} (see {@link #q6kPlanes}).
+     * Each plane is decoded from the i8 bytes by i8 operations only ({@code q & 15}, {@code q >>>
+     * 4}), its scales of a lower rank: IREE clones such a "bit-extend" decode into the
+     * contraction's dispatch, so the f32 weight is never written; an i32 operand of full rank (the
+     * {@code iota} shift of {@link #nibble}) or a reshape between decode and dot stops it.
      */
     public static Value[] planes(HloBuilder b, Format f, Value stored) {
         if (!hasPlanes(f)) {
@@ -324,10 +324,7 @@ public final class Quant {
         }
         map[lead.length] = lead.length + 1;
         Value qh =
-                b.reshape(
-                        b.broadcastInDim(
-                                bytes(b, stored, 16, 48), map, dims(lead, 4, 32)),
-                        ps);
+                b.reshape(b.broadcastInDim(bytes(b, stored, 16, 48), map, dims(lead, 4, 32)), ps);
         Value[] planes = new Value[2];
         for (int h = 0; h < 2; h++) {
             Value nib =
@@ -338,8 +335,7 @@ public final class Quant {
                     b.reshape(
                             b.broadcastInDim(
                                     b.convert(
-                                            b.constantI32(
-                                                    new int[] {h, 2 + h, 4 + h, 6 + h}, 4, 1),
+                                            b.constantI32(new int[] {h, 2 + h, 4 + h, 6 + h}, 4, 1),
                                             IntegerType.I8),
                                     new long[] {lead.length, lead.length + 1},
                                     dims(lead, 4, 32)),
@@ -391,9 +387,7 @@ public final class Quant {
                                 b.shiftRightLogical(qh, b.splatLike(qh, 4 * a + 2 * c)),
                                 b.splatLike(qh, 3));
                 Value q =
-                        b.sub(
-                                b.or(nib, b.shiftLeft(hi, b.splatLike(hi, 4))),
-                                b.splatLike(hi, 32));
+                        b.sub(b.or(nib, b.shiftLeft(hi, b.splatLike(hi, 4))), b.splatLike(hi, 32));
                 Value sk = b.reshape(b.sliceAxis(s, m + 2, k, k + 1), dims(out, nb, 2, 2));
                 Value skE = b.reshape(expand(b, sk, dims(out, nb, 2, 2, 16)), g2);
                 planes[2 * a + c] = b.mul(b.convert(q, FloatType.F32), skE);
@@ -483,8 +477,8 @@ public final class Quant {
      * flushes denormals, so the elements of those blocks that are below {@code FLT_MIN} decode to
      * zero where the interpreter keeps them. All such elements are at most {@code 12·2^-127} (about
      * 7.1e-38; the codes are twice the E2M1 values). Rescaling does not fix it: the product is
-     * subnormal too. Accepted as below any dot-product significance; the bound is pinned by
-     * {@code MxfpSubnormalTest#mxfp4SubnormalScalesStayBelowNormalRange}.
+     * subnormal too. Accepted as below any dot-product significance; the bound is pinned by {@code
+     * MxfpSubnormalTest#mxfp4SubnormalScalesStayBelowNormalRange}.
      */
     private static Value mxfp4(HloBuilder b, Value raw, long[] lead, Value gate) {
         Value e = b.reshape(u8(b, bytes(b, raw, 0, 1)), lead);
@@ -739,10 +733,7 @@ public final class Quant {
         // merged with constant 0/1 masks, not concatenated (no concatenate on the decode path)
         Value sc =
                 halvesMerged(
-                        b,
-                        lead,
-                        b.and(a, i32(b, four, 63)),
-                        b.or(b.and(c, i32(b, four, 15)), hiA));
+                        b, lead, b.and(a, i32(b, four, 63)), b.or(b.and(c, i32(b, four, 15)), hiA));
         Value mn =
                 halvesMerged(
                         b,
@@ -777,12 +768,8 @@ public final class Quant {
         map[lead.length] = lead.length + 1;
         Value f = b.broadcastInDim(first, map, two);
         Value g = b.broadcastInDim(second, map, two);
-        Value m0 =
-                b.broadcastInDim(
-                        b.constantI32(new int[] {1, 0}, 2, 1), maskMap, two);
-        Value m1 =
-                b.broadcastInDim(
-                        b.constantI32(new int[] {0, 1}, 2, 1), maskMap, two);
+        Value m0 = b.broadcastInDim(b.constantI32(new int[] {1, 0}, 2, 1), maskMap, two);
+        Value m1 = b.broadcastInDim(b.constantI32(new int[] {0, 1}, 2, 1), maskMap, two);
         return b.reshape(b.add(b.mul(f, m0), b.mul(g, m1)), dims(lead, 8));
     }
 
