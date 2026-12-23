@@ -101,7 +101,7 @@ Compiled modules are cached under `<KernelCachePaths.versionRoot()>/iree/<hash>.
   In `task/worker.c`, the last drainer of a compute slot decides to release it, then does so with a CAS on `active_drainers`. The tag in that counter changed only on release, so a second worker could enter and leave in between unnoticed.
   If that worker left meaning to come back (its reason is only in its local state, having consumed `needs_drain` / `retain_drain`), the first worker still put the process to sleep, with an unfinished command buffer in `compute_current`.
   `src/main/native/patches/iree-5332c682-compute-slot-release-aba.patch` also advances the tag on every entry, so an outdated release fails and the later worker decides.
-  `src/main/native/patches/iree-compute-slot-release-repro.py` reproduces the hang with the stock pip runtime (a race: allow 15 minutes or more). Not yet reported upstream.
+  `src/main/native/patches/iree-compute-slot-release-repro.py` reproduces the hang with the stock pip runtime (a race: allow 15 minutes or more). Reported upstream: https://github.com/iree-org/iree/issues/25560; drop the patch once a fixed revision is used for both compiler and runtime.
 - **Proactor pool.** Since IREE 3.14, HAL devices need an async proactor pool in their create params; `jota_iree_rt_device_create` creates one, as `iree_runtime_instance_try_create_default_device` does.
 
 ## Tests
