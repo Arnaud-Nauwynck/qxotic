@@ -173,7 +173,8 @@ public final class HloExports {
             Map<String, MemoryView<MemorySegment>> tensors,
             Settings s) {
         // JINFER_NO_SCALE_BARRIERS=1: no per-block optimization_barrier (IREE keeps the tile loops
-        // on the device, see Quant#SCALE_BARRIERS); XLA exports keep them.
+        // on the device, see Quant#SCALE_BARRIERS); XLA exports keep them. Qwen4-35B decode on IREE:
+        // -16 % with RAW, no gain with RAW_FUSED, which has few tile loops left.
         boolean barriers = !"1".equals(System.getenv("JINFER_NO_SCALE_BARRIERS"));
         ScopedValue.Carrier c = ScopedValue.where(Quant.SCALE_BARRIERS, barriers);
         // JINFER_QSA_STABLE_TIES=1: Qsa.select as a stable top-k (no tie replay loop)
