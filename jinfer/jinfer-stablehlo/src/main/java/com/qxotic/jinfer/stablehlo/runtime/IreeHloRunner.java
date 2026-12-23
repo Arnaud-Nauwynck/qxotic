@@ -348,6 +348,11 @@ public final class IreeHloRunner extends HloRunner {
      * {@code -Djinfer.iree.statistics=true}: one stderr line per call with the IREE allocator's
      * live and peak bytes and the process's anonymous RSS, to tell memory the allocator holds from
      * memory held elsewhere (shim ABI 3; ignored before).
+     *
+     * <p>RssAnon includes the Java heap: a decode allocates a few MiB of garbage per call, so it
+     * creeps up while eden touches new pages, across young GCs too when G1 expands the heap, up to
+     * {@code -Xmx}. For a leak check use {@code -Xms} = {@code -Xmx} with {@code
+     * -XX:+AlwaysPreTouch}.
      */
     private static final boolean STATISTICS = Boolean.getBoolean("jinfer.iree.statistics");
 
