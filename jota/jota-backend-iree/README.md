@@ -33,6 +33,8 @@ git clone https://github.com/iree-org/iree && git -C iree checkout <compiler rev
 git -C iree submodule update --init --depth 1 third_party/flatcc
 # recommended for long-running programs at 5332c682 (see "TLSF slab growth" below):
 git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-tlsf-pool-scan-slabs.patch
+# fixes a rare hang on local-task (see "Compute-slot release race" below):
+git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-compute-slot-release-aba.patch
 ```
 
 With Maven, which also packages the library in the jar under `META-INF/native/<os>/<arch>/` (it is then found without any setting, extracted once to the jota cache):
@@ -94,7 +96,12 @@ Compiled modules are cached under `<KernelCachePaths.versionRoot()>/iree/<hash>.
   `src/main/native/patches/iree-5332c682-tlsf-pool-scan-slabs.patch` scans every committed slab before growing (35B: flat at 42 slabs); `local-sync` does not pool and is not affected.
   `src/main/native/patches/iree-tlsf-slab-stranding-repro.py` reproduces it with the stock pip runtime (no custom build): two 40 + 24 MiB transients in a `stablehlo.while` grow RssAnon by 64 MiB a call per loop iteration on `local-task`, flat on `local-sync`.
   Not yet reported upstream; rerun the reproducer when moving to a new IREE revision and drop the patch once it stays flat.
-  Build the runtime from a clean checkout of the compiler's revision with only this patch applied, and check prefill as well as decode: a library relinked from an unrecorded scratch tree grew RssAnon by ~2.6 GiB per Qwen4-35B `prefill_32` call, while a clean 5332c682 + patch build stays flat (20 calls, 39.4 GiB; `-Djinfer.iree.statistics=true` prints RssAnon per call).
+  Build the runtime from a clean checkout of the compiler's revision with only the patches in `src/main/native/patches` applied, and check prefill as well as decode: a library relinked from an unrecorded scratch tree grew RssAnon by ~2.6 GiB per Qwen4-35B `prefill_32` call, while a clean 5332c682 + patch build stays flat (20 calls, 39.4 GiB; `-Djinfer.iree.statistics=true` prints RssAnon per call).
+- **Compute-slot release race: `local-task` hang (IREE bug, 5332c682, same code on upstream `main` on 2026-12-23).** An invocation never returns: the caller waits on the fence and every `iree-worker` is idle.
+  In `task/worker.c`, the last drainer of a compute slot decides to release it, then does so with a CAS on `active_drainers`. The tag in that counter changed only on release, so a second worker could enter and leave in between unnoticed.
+  If that worker left meaning to come back (its reason is only in its local state, having consumed `needs_drain` / `retain_drain`), the first worker still put the process to sleep, with an unfinished command buffer in `compute_current`.
+  `src/main/native/patches/iree-5332c682-compute-slot-release-aba.patch` also advances the tag on every entry, so an outdated release fails and the later worker decides.
+  `src/main/native/patches/iree-compute-slot-release-repro.py` reproduces the hang with the stock pip runtime (a race: allow 15 minutes or more). Not yet reported upstream.
 - **Proactor pool.** Since IREE 3.14, HAL devices need an async proactor pool in their create params; `jota_iree_rt_device_create` creates one, as `iree_runtime_instance_try_create_default_device` does.
 
 ## Tests

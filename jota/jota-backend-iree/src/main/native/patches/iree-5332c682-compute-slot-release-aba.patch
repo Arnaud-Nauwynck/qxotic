@@ -1,0 +1,136 @@
+diff --git a/runtime/src/iree/task/executor_impl.h b/runtime/src/iree/task/executor_impl.h
+index ecb2dc7..c2afa7c 100644
+--- a/runtime/src/iree/task/executor_impl.h
++++ b/runtime/src/iree/task/executor_impl.h
+@@ -48,24 +48,28 @@ typedef struct iree_alignas(iree_hardware_destructive_interference_size)
+   // persistent process was republished before the old release callback runs.
+   iree_atomic_int32_t placement_epoch;
+ 
+-  // Tagged drainer counter: {generation(32) | count(32)}.
++  // Tagged drainer counter: {epoch(32) | count(32)}.
+   //
+   // The low 32 bits are the active drainer count — workers between their
+-  // fetch_add and fetch_sub. The high 32 bits are a monotonically increasing
+-  // generation counter, incremented each time the slot is released. This
+-  // prevents a generational ABA race where a worker's CAS(0→sentinel)
+-  // succeeds on a different "lifetime" of the slot:
++  // fetch_add and fetch_sub. The high 32 bits are an epoch that advances each
++  // time a drainer enters the slot and each time the slot is released. A
++  // worker's CAS(epoch|0 → epoch|sentinel) therefore only succeeds if nobody
++  // entered or released the slot since the worker left it:
+   //
+-  //   Worker A: fetch_sub → count=0, about to CAS but preempted.
+-  //   Worker B: re-enters slot, drains, releases (gen++, count reset to 0).
+-  //   Worker A: CAS would match count=0 from the new generation without
+-  //             the generation tag. WITH the tag, the CAS fails because
+-  //             gen_old ≠ gen_new.
++  //   Worker A: drains, sees no work, leaves (count=0), decides to release and
++  //             is delayed before its CAS.
++  //   Worker B: enters, consumes needs_drain/retain_drain (or finds progress it
++  //             intends to come back for) and leaves (count=0).
++  //   Worker A: without the entry epoch the CAS succeeds and puts the process
++  //             to sleep. B's reason to keep draining only exists in B's local
++  //             state, so B returns to an empty slot and the work is stranded.
++  //             With it the CAS fails and B, the later drainer, decides.
+   //
+-  // fetch_add(1)/fetch_sub(1) operate on the full 64-bit value but only
+-  // affect the count bits (count is always small, never overflows into
+-  // generation). The sentinel (INT32_MIN in the count bits) is detected
+-  // via (int32_t)prev < 0.
++  // Entering adds IREE_TASK_SLOT_ENTER (epoch+1, count+1) and leaving subtracts
++  // 1. Workers that bail out without draining subtract IREE_TASK_SLOT_ENTER so
++  // that they leave no trace: a releasing worker waits for the exact
++  // epoch|sentinel value to be restored. The sentinel (INT32_MIN in the count
++  // bits) is detected via (int32_t)prev < 0.
+   iree_atomic_int64_t active_drainers;
+   // Set to 1 by the first worker to claim completion (via CAS). Ensures
+   // the eager completion callback (signaling, dependent activation) runs
+@@ -77,10 +81,14 @@ static_assert(sizeof(iree_task_compute_slot_t) <=
+                   iree_hardware_destructive_interference_size,
+               "compute slots must fit within one cache line");
+ 
+-// Generation increment for the active_drainers tagged counter.
+-// Adding this to the 64-bit value increments the generation by 1.
++// Epoch increment for the active_drainers tagged counter.
++// Adding this to the 64-bit value increments the epoch by 1.
+ #define IREE_TASK_SLOT_GEN_INCREMENT ((int64_t)1 << 32)
+ 
++// Added to active_drainers by a worker entering the slot: one more active
++// drainer and a new epoch.
++#define IREE_TASK_SLOT_ENTER (IREE_TASK_SLOT_GEN_INCREMENT + 1)
++
+ // Sentinel value for the count portion of active_drainers, indicating
+ // that the slot is being released. Workers that see a negative count
+ // (bit 31 set) bail immediately.
+diff --git a/runtime/src/iree/task/worker.c b/runtime/src/iree/task/worker.c
+index a341072..202c49c 100644
+--- a/runtime/src/iree/task/worker.c
++++ b/runtime/src/iree/task/worker.c
+@@ -365,7 +365,8 @@ static void iree_task_worker_release_compute_process(
+   // during the release window does not inherit a stale claimed flag.
+   iree_atomic_store(&slot->completion_claimed, 0, iree_memory_order_relaxed);
+   int64_t next_generation =
+-      (tagged_sentinel & ~(int64_t)UINT32_MAX) + IREE_TASK_SLOT_GEN_INCREMENT;
++      (int64_t)((uint64_t)(tagged_sentinel & ~(int64_t)UINT32_MAX) +
++                (uint64_t)IREE_TASK_SLOT_GEN_INCREMENT);
+   int64_t expected_sentinel = tagged_sentinel;
+   while (!iree_atomic_compare_exchange_weak(
+       &slot->active_drainers, &expected_sentinel, next_generation,
+@@ -472,7 +473,8 @@ static void iree_task_worker_release_compute_process(
+ // Attempts to claim and release the caller's observed compute-slot lifetime.
+ // The active-drainer value must still be the exact empty generation produced by
+ // the caller's drain exit; a later generation belongs to a newer slot lifetime
+-// and must not be cleared by this release attempt.
++// or to a drainer that entered after the caller's decision. Neither may be
++// cleared by this release attempt: the later drainer makes its own decision.
+ static bool iree_task_worker_try_release_compute_process(
+     iree_task_worker_t* worker, iree_task_compute_slot_t* slot,
+     iree_task_process_t* process, int64_t expected_empty_drainers,
+@@ -707,9 +709,10 @@ static bool iree_task_worker_drain_compute_slots(iree_task_worker_t* worker) {
+     // active count; if the sentinel bit is set the slot is being released, so
+     // undo our claim and skip this slot.
+     int64_t previous_drainers = iree_atomic_fetch_add(
+-        &slot->active_drainers, 1, iree_memory_order_acq_rel);
++        &slot->active_drainers, IREE_TASK_SLOT_ENTER,
++        iree_memory_order_acq_rel);
+     if (IREE_UNLIKELY((int32_t)previous_drainers < 0)) {
+-      iree_atomic_fetch_sub(&slot->active_drainers, 1,
++      iree_atomic_fetch_sub(&slot->active_drainers, IREE_TASK_SLOT_ENTER,
+                             iree_memory_order_release);
+       continue;
+     }
+@@ -720,7 +723,7 @@ static bool iree_task_worker_drain_compute_slots(iree_task_worker_t* worker) {
+     iree_task_process_t* process = (iree_task_process_t*)iree_atomic_load(
+         &slot->process, iree_memory_order_acquire);
+     if (!process || (intptr_t)process == IREE_TASK_COMPUTE_SLOT_RESERVED) {
+-      iree_atomic_fetch_sub(&slot->active_drainers, 1,
++      iree_atomic_fetch_sub(&slot->active_drainers, IREE_TASK_SLOT_ENTER,
+                             iree_memory_order_release);
+       continue;
+     }
+@@ -729,7 +732,7 @@ static bool iree_task_worker_drain_compute_slots(iree_task_worker_t* worker) {
+     if (IREE_UNLIKELY(slot_placement_epoch == 0 ||
+                       slot_placement_epoch !=
+                           iree_task_process_placement_epoch(process))) {
+-      iree_atomic_fetch_sub(&slot->active_drainers, 1,
++      iree_atomic_fetch_sub(&slot->active_drainers, IREE_TASK_SLOT_ENTER,
+                             iree_memory_order_release);
+       continue;
+     }
+@@ -942,8 +945,15 @@ static bool iree_task_worker_drain_compute_slots(iree_task_worker_t* worker) {
+             &process->warm_retainers, 1, iree_memory_order_acq_rel);
+         IREE_ASSERT(prior_warm_retainers > 0, "warm retainer count underflow");
+         if (!rejoin_process && prior_warm_retainers == 1) {
++          // Other drainers may have entered and left while this worker was
++          // warm, and none of them could release the slot. Use a fresh
++          // snapshot; the placement epoch rejects newer slot lifetimes.
++          const int64_t empty_drainers =
++              iree_atomic_load(&slot->active_drainers,
++                               iree_memory_order_acquire) &
++              ~(int64_t)UINT32_MAX;
+           iree_task_worker_try_release_compute_process(
+-              worker, slot, process, release_generation, slot_placement_epoch,
++              worker, slot, process, empty_drainers, slot_placement_epoch,
+               iree_task_process_is_terminal(process));
+         }
+       }
