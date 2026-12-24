@@ -405,7 +405,7 @@ public class QuantTest {
 
     /**
      * The K-quant planes have no concatenate and no iota: the scale unpack merges its halves with
-     * constant masks, and the fifth bit is a constant shift.
+     * constant masks, and the fifth bit is a static shift.
      */
     @org.junit.jupiter.api.Test
     void kQuantPlanesHaveNoConcatenateOrIota() {
@@ -420,6 +420,37 @@ public class QuantTest {
                     0, count(text, "stablehlo.concatenate"), f + " planes concatenate");
             org.junit.jupiter.api.Assertions.assertFalse(
                     text.contains("stablehlo.iota"), f + " planes use iota");
+        }
+    }
+
+    /**
+     * Q5_K planes are one per 32-element group: {@code qh}, shared by the groups, broadcast over a
+     * group axis leaves a reshape before the dot, and IREE then materializes the f32 plane. No i8
+     * value is broadcast, and none of the bytes' values is reshaped.
+     */
+    @Test
+    void q5kPlanesDecodeWithoutAGroupAxis() {
+        HloModule m = new HloModule();
+        HloFunction fn = m.function("main");
+        var b = fn.body();
+        var planes =
+                Quant.planes(
+                        b,
+                        Quant.Format.Q5_K,
+                        fn.arg(
+                                "w",
+                                TensorType.of(
+                                        com.qxotic.jota.stablehlo.type.IntegerType.I8, 8, 2, 176)));
+        assertEquals(8, planes.length);
+        for (var p : planes) {
+            assertArrayEquals(
+                    new long[] {8, 2, 32}, com.qxotic.jinfer.stablehlo.build.HloBuilder.dims(p));
+        }
+        fn.returns(planes);
+        for (String line : MlirPrinter.print(m.build()).split("\n")) {
+            if (line.contains("stablehlo.reshape") || line.contains("broadcast_in_dim")) {
+                org.junit.jupiter.api.Assertions.assertFalse(line.contains("x32xi8>"), line);
+            }
         }
     }
 

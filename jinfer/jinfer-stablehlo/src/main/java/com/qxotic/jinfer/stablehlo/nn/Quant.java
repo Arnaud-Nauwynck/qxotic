@@ -258,20 +258,19 @@ public final class Quant {
      * planes for a contraction that fuses the decode (IREE, {@code Linear.applyPlanes}, {@code
      * Linear.batchedPlanes}): {@code n} planes {@code [L..., out, P, w]} f32, the planes taking
      * turns every 32 elements and each such run being {@code 32 / w} groups. {@code w} is the span
-     * of one scale, so that every scale has the shape {@code [L..., out, P]}. Q4_K, Q5_K: {@code n
-     * = 2, w = 32}, element {@code [.., r, 4b + g, e]} of plane {@code h} is element {@code 32·(2g
-     * + h) + e} of block {@code b} (the low, {@code h = 0}, or high nibble of byte {@code 32g +
-     * e}). Q6_K: {@code n = 4, w = 16} (see {@link #q6kPlanes}). Each plane is decoded from the i8
-     * bytes by i8 operations only ({@code q & 15}, {@code q >>> 4}), its scales of a lower rank:
-     * IREE clones such a "bit-extend" decode into the contraction's dispatch, so the f32 weight is
-     * never written; an i32 operand of full rank (the {@code iota} shift of {@link #nibble}) or a
-     * reshape between decode and dot stops it, also the reshape left by a scale broadcast over a
-     * part of the last axis.
+     * of one scale, so that every scale has the shape {@code [L..., out, P]}. Q4_K: {@code n = 2, w
+     * = 32}, element {@code [.., r, 4b + g, e]} of plane {@code h} is element {@code 32·(2g + h) +
+     * e} of block {@code b} (the low, {@code h = 0}, or high nibble of byte {@code 32g + e}). Q5_K:
+     * {@code n = 8, w = 32} (see {@link #q5kPlanes}). Q6_K: {@code n = 4, w = 16} (see {@link
+     * #q6kPlanes}). Each plane is decoded from the i8 bytes by i8 operations only ({@code q & 15},
+     * {@code q >>> 4}), its scales of a lower rank: IREE clones such a "bit-extend" decode into the
+     * contraction's dispatch, so the f32 weight is never written; an i32 operand of full rank (the
+     * {@code iota} shift of {@link #nibble}) or a reshape between decode and dot stops it, also the
+     * reshape left by a scale broadcast over a part of the last axis.
      *
      * <p>The scales are behind the per-block barrier even when {@link #SCALE_BARRIERS} is false:
      * without it IREE merges the scale computation into the Q6_K decode, whose split axes leave
-     * such a reshape. The Q5_K decode is not fused by IREE 3.14.0 even with it: the per-group shift
-     * of the fifth bit splits the axes too.
+     * such a reshape.
      */
     public static Value[] planes(HloBuilder b, Format f, Value stored) {
         if (!hasPlanes(f)) {
@@ -315,51 +314,38 @@ public final class Quant {
     }
 
     /**
-     * Q5_K planes: the Q4_K planes with the fifth bit added. Element {@code (g, h, e)} of block
-     * {@code b} is plane {@code h}, group {@code g} ({@code P = 4b + g}), lane {@code e}: its
-     * nibble (low for {@code h = 0}, high for {@code h = 1}) plus {@code 16} times bit {@code 2g +
-     * h} of {@code qh[e]}. The bit is a shift by a per-group constant ({@code [4, 1]}, broadcast
-     * over the block and lanes: no iota, no concatenate), of the i8 {@code qh} broadcast over the
-     * four groups: the decode stays a bit-extend.
+     * Q5_K planes, eight of them ({@code k = 2g + h}), each {@code [L..., out, nb, 32]}: element
+     * {@code (b, e)} is element {@code 32k + e} of block {@code b}, the nibble {@code h} of byte
+     * {@code 32g + e} plus {@code 16} times bit {@code k} of {@code qh[e]}. One plane per group, so
+     * that the bit is a static shift and {@code qh}, which the groups share, is not broadcast: with
+     * planes of {@code 4·nb} groups IREE decodes {@code [.., nb, 4, 32]} and reshapes it before the
+     * dot, which then reads a materialized f32 weight.
      */
     private static Value[] q5kPlanes(HloBuilder b, Value stored, long[] lead) {
-        long[] outDims = Arrays.copyOf(lead, lead.length - 1);
-        long[] ps = dims(outDims, lead[lead.length - 1] * 4, 32);
-        long[] small = dims(outDims, lead[lead.length - 1] * 4);
+        long[] ps = dims(lead, 32);
         Value[] dm = scalesAndMins(b, stored, lead, null); // [lead..., 4, 2] each
-        int hAxis = lead.length + 1;
-        Value q = b.reshape(bytes(b, stored, 48, 176), ps); // i8, the nibbles
-        // qh[32] of each block, broadcast over its four groups: [lead..., 4, 32] → ps
-        long[] map = new long[lead.length + 1];
-        for (int i = 0; i < lead.length; i++) {
-            map[i] = i;
-        }
-        map[lead.length] = lead.length + 1;
-        Value qh =
-                b.reshape(b.broadcastInDim(bytes(b, stored, 16, 48), map, dims(lead, 4, 32)), ps);
-        Value[] planes = new Value[2];
-        for (int h = 0; h < 2; h++) {
-            Value nib =
-                    h == 0
-                            ? b.and(q, b.splatLike(q, 15))
-                            : b.shiftRightLogical(q, b.splatLike(q, 4));
-            Value shift =
-                    b.reshape(
-                            b.broadcastInDim(
-                                    b.convert(
-                                            b.constantI32(new int[] {h, 2 + h, 4 + h, 6 + h}, 4, 1),
-                                            IntegerType.I8),
-                                    new long[] {lead.length, lead.length + 1},
-                                    dims(lead, 4, 32)),
-                            ps);
-            Value bit = b.and(b.shiftRightLogical(qh, shift), b.splatLike(qh, 1));
-            Value full = b.or(nib, b.shiftLeft(bit, b.splatLike(bit, 4)));
-            Value sc = b.reshape(b.sliceAxis(dm[0], hAxis, h, h + 1), small);
-            Value mn = b.reshape(b.sliceAxis(dm[1], hAxis, h, h + 1), small);
-            planes[h] =
-                    b.sub(
-                            b.mul(b.convert(full, FloatType.F32), expand(b, sc, ps)),
-                            expand(b, mn, ps));
+        int gAxis = lead.length;
+        Value qh = bytes(b, stored, 16, 48); // i8 [lead..., 32]
+        Value[] planes = new Value[8];
+        for (int g = 0; g < 4; g++) {
+            Value q = bytes(b, stored, 48 + 32L * g, 80 + 32L * g); // i8, the group's nibbles
+            Value scg = b.sliceAxis(dm[0], gAxis, g, g + 1);
+            Value mng = b.sliceAxis(dm[1], gAxis, g, g + 1);
+            for (int h = 0; h < 2; h++) {
+                int k = 2 * g + h;
+                Value nib =
+                        h == 0
+                                ? b.and(q, b.splatLike(q, 15))
+                                : b.shiftRightLogical(q, b.splatLike(q, 4));
+                Value bit = b.and(b.shiftRightLogical(qh, b.splatLike(qh, k)), b.splatLike(qh, 1));
+                Value full = b.or(nib, b.shiftLeft(bit, b.splatLike(bit, 4)));
+                Value sc = b.reshape(b.sliceAxis(scg, gAxis + 1, h, h + 1), lead);
+                Value mn = b.reshape(b.sliceAxis(mng, gAxis + 1, h, h + 1), lead);
+                planes[k] =
+                        b.sub(
+                                b.mul(b.convert(full, FloatType.F32), expand(b, sc, ps)),
+                                expand(b, mn, ps));
+            }
         }
         return planes;
     }
