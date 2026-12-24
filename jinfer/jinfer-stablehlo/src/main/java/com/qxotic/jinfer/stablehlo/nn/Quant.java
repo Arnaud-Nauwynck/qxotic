@@ -267,6 +267,11 @@ public final class Quant {
      * never written; an i32 operand of full rank (the {@code iota} shift of {@link #nibble}) or a
      * reshape between decode and dot stops it, also the reshape left by a scale broadcast over a
      * part of the last axis.
+     *
+     * <p>The scales are behind the per-block barrier even when {@link #SCALE_BARRIERS} is false:
+     * without it IREE merges the scale computation into the Q6_K decode, whose split axes leave
+     * such a reshape. The Q5_K decode is not fused by IREE 3.14.0 even with it: the per-group shift
+     * of the fifth bit splits the axes too.
      */
     public static Value[] planes(HloBuilder b, Format f, Value stored) {
         if (!hasPlanes(f)) {
@@ -276,6 +281,10 @@ public final class Quant {
         if (lead.length < 2) {
             throw new IllegalArgumentException("planes of [..., out, nb, bytes] only");
         }
+        return ScopedValue.where(SCALE_BARRIERS, true).call(() -> planes(b, f, stored, lead));
+    }
+
+    private static Value[] planes(HloBuilder b, Format f, Value stored, long[] lead) {
         if (f == Format.Q6_K) {
             return q6kPlanes(b, stored, lead);
         }
@@ -410,7 +419,8 @@ public final class Quant {
      * stays). XLA wants the barrier; IREE splits every tiled-projection iteration at it into two
      * command buffers with a blocking host wait between them (29k waits per Qwen4-35B decode
      * token). The copy of the loop's accumulator each iteration is not the barrier's doing: see
-     * {@link Linear#BLOCKED_TILES}. Default true.
+     * {@link Linear#BLOCKED_TILES}. {@link #planes} ignores it: its fusion needs the barrier.
+     * Default true.
      */
     public static final ScopedValue<Boolean> SCALE_BARRIERS = ScopedValue.newInstance();
 
