@@ -424,32 +424,31 @@ public class QuantTest {
     }
 
     /**
-     * Q5_K planes are one per 32-element group: {@code qh}, shared by the groups, broadcast over a
-     * group axis leaves a reshape before the dot, and IREE then materializes the f32 plane. No i8
-     * value is broadcast, and none of the bytes' values is reshaped.
+     * The planes are one per scale, {@code [out, nb, w]}, decoded from slices of the stored bytes:
+     * no i8 value is reshaped (IREE copies the bytes in a dispatch of their own) or broadcast (the
+     * reshape left before the dot makes IREE materialize the f32 plane).
      */
-    @Test
-    void q5kPlanesDecodeWithoutAGroupAxis() {
+    @ParameterizedTest
+    @EnumSource(
+            value = Quant.Format.class,
+            names = {"Q4_K", "Q5_K", "Q6_K"})
+    void planesDecodeSlicesOfTheStoredBytes(Quant.Format f) {
         HloModule m = new HloModule();
         HloFunction fn = m.function("main");
         var b = fn.body();
-        var planes =
-                Quant.planes(
-                        b,
-                        Quant.Format.Q5_K,
-                        fn.arg(
-                                "w",
-                                TensorType.of(
-                                        com.qxotic.jota.stablehlo.type.IntegerType.I8, 8, 2, 176)));
-        assertEquals(8, planes.length);
+        var planes = Quant.planes(b, f, fn.arg("w", Quant.storage(f, 8, 512)));
+        int n = f == Quant.Format.Q6_K ? 16 : 8;
+        assertEquals(n, planes.length);
         for (var p : planes) {
             assertArrayEquals(
-                    new long[] {8, 2, 32}, com.qxotic.jinfer.stablehlo.build.HloBuilder.dims(p));
+                    new long[] {8, 2, 256 / n},
+                    com.qxotic.jinfer.stablehlo.build.HloBuilder.dims(p));
         }
         fn.returns(planes);
+        String shape = "x" + 256 / n + "xi8>";
         for (String line : MlirPrinter.print(m.build()).split("\n")) {
             if (line.contains("stablehlo.reshape") || line.contains("broadcast_in_dim")) {
-                org.junit.jupiter.api.Assertions.assertFalse(line.contains("x32xi8>"), line);
+                org.junit.jupiter.api.Assertions.assertFalse(line.contains(shape), line);
             }
         }
     }
@@ -494,10 +493,7 @@ public class QuantTest {
         HloFunction fn = m.function("main");
         TensorType st = Quant.storage(Quant.Format.Q6_K, 3, 512);
         var b = fn.body();
-        var plane = Quant.planes(b, Quant.Format.Q6_K, fn.arg("w", st))[3];
-        // one scale per group of 16: a scale over a part of the last axis is not fused by IREE
-        org.junit.jupiter.api.Assertions.assertArrayEquals(
-                new long[] {3, 8, 16}, com.qxotic.jinfer.stablehlo.build.HloBuilder.dims(plane));
+        var plane = Quant.planes(b, Quant.Format.Q6_K, fn.arg("w", st))[15];
         fn.returns(plane);
         String text = com.qxotic.jota.stablehlo.text.MlirPrinter.print(m.build());
         org.junit.jupiter.api.Assertions.assertFalse(
