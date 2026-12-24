@@ -14,6 +14,18 @@ public final class Linear {
     private Linear() {}
 
     /**
+     * Bound to true, {@link #applyTiled} runs a long tile loop as two nested ones: blocks of tiles,
+     * each collected in an accumulator of its own. IREE never updates a loop-carried tensor in
+     * place: every iteration copies it whole, whatever its layout, so one loop over the 7760 tiles
+     * of a 248320-row lm_head copies 7.18 GiB per token, two copy 0.16 GiB. Default false: XLA
+     * updates in place and compiles the single loop into one kernel.
+     */
+    public static final ScopedValue<Boolean> BLOCKED_TILES = ScopedValue.newInstance();
+
+    /** Fewest tiles {@link #BLOCKED_TILES} splits: below, the copied accumulator is small. */
+    static final long MIN_BLOCKED_TILES = 256;
+
+    /**
      * {@code y = x · Wᵀ}: {@code x} is {@code [..., in]}, {@code w} is {@code [out, in]} (the GGUF
      * / jinfer weight layout) → {@code [..., out]}. A weight stored in another float type (bf16,
      * f16) is converted to the activation type first.
@@ -132,30 +144,78 @@ public final class Linear {
         if (out % tileRows != 0) {
             throw new IllegalArgumentException(tileRows + " rows do not divide " + out);
         }
+        long block = BLOCKED_TILES.orElse(false) ? blockRows(out, tileRows) : out;
+        if (block == out) {
+            return tileLoop(b, x, f, stored, tileRows, null, out);
+        }
+        IntegerType i32 = IntegerType.I32;
+        TensorType acc =
+                TensorType.of(HloBuilder.type(x).elementType(), HloBuilder.dims(x)[0], out);
+        return b.whileLoop(
+                        List.of(b.scalar(i32, 0), x, stored, b.constant(acc, 0)),
+                        c -> c.b().compare(HloBuilder.Cmp.LT, c.arg(0), c.b().scalar(i32, out)),
+                        c -> {
+                            HloBuilder bb = c.b();
+                            Value r = c.arg(0);
+                            Value y = tileLoop(bb, c.arg(1), f, c.arg(2), tileRows, r, block);
+                            return List.of(
+                                    bb.add(r, bb.scalar(i32, block)),
+                                    c.arg(1),
+                                    c.arg(2),
+                                    bb.dynamicUpdateSlice(
+                                            c.arg(3), y, List.of(bb.scalar(i32, 0), r)));
+                        })
+                .get(3);
+    }
+
+    /**
+     * Rows per block of {@link #BLOCKED_TILES}: the smallest divisor of the tile count that is at
+     * least its square root, in rows; {@code out} (one loop) under {@link #MIN_BLOCKED_TILES}.
+     */
+    static long blockRows(long out, long tileRows) {
+        long tiles = out / tileRows;
+        if (tiles < MIN_BLOCKED_TILES) {
+            return out;
+        }
+        long g = (long) Math.ceil(Math.sqrt(tiles));
+        while (tiles % g != 0) {
+            g++;
+        }
+        return g * tileRows;
+    }
+
+    /** Output rows {@code [from, from + count)} of {@link #applyTiled} ({@code from} null: 0). */
+    private static Value tileLoop(
+            HloBuilder b,
+            Value x,
+            Quant.Format f,
+            Value stored,
+            long tileRows,
+            Value from,
+            long count) {
+        long[] sd = HloBuilder.dims(stored);
         long rows = HloBuilder.dims(x)[0];
         ElementType et = HloBuilder.type(x).elementType();
         IntegerType i32 = IntegerType.I32;
         long[] tileDims = sd.clone();
         tileDims[0] = tileRows;
-        // The accumulator is [tiles, rows, tileRows], indexed by the tile number on its leading
-        // axis: each iteration writes one whole slice of it. IREE copies a loop-carried
-        // accumulator whole when the update is at a row offset of the output; the reshape and
-        // transpose back to [rows, out] happen once, after the loop.
-        long tiles = out / tileRows;
-        List<Value> result =
-                b.whileLoop(
-                        List.of(
-                                b.scalar(i32, 0),
-                                x,
-                                stored,
-                                b.constant(TensorType.of(et, tiles, rows, tileRows), 0)),
-                        c -> c.b().compare(HloBuilder.Cmp.LT, c.arg(0), c.b().scalar(i32, out)),
+        List<Value> init = new ArrayList<>();
+        init.add(b.scalar(i32, 0));
+        init.add(x);
+        init.add(stored);
+        init.add(b.constant(TensorType.of(et, rows, count), 0));
+        if (from != null) {
+            init.add(from);
+        }
+        return b.whileLoop(
+                        init,
+                        c -> c.b().compare(HloBuilder.Cmp.LT, c.arg(0), c.b().scalar(i32, count)),
                         c -> {
                             HloBuilder bb = c.b();
                             Value r = c.arg(0);
                             Value zero = bb.scalar(i32, 0);
                             List<Value> at = new ArrayList<>();
-                            at.add(r);
+                            at.add(from == null ? r : bb.add(c.arg(4), r));
                             for (int i = 1; i < sd.length; i++) {
                                 at.add(zero);
                             }
@@ -176,17 +236,16 @@ public final class Linear {
                                                     new long[] {1}),
                                             1,
                                             0); // [T, tile]
-                            Value tile = bb.div(r, bb.scalar(i32, tileRows));
-                            Value slice = bb.reshape(y, 1, rows, tileRows);
-                            return List.of(
-                                    bb.add(r, bb.scalar(i32, tileRows)),
-                                    xv,
-                                    c.arg(2),
-                                    bb.dynamicUpdateSlice(
-                                            c.arg(3), slice, List.of(tile, zero, zero)));
-                        });
-        // [tiles, rows, tileRows] -> [rows, tiles, tileRows] -> [rows, out]
-        Value acc = b.transpose(result.get(3), 1, 0, 2);
-        return b.reshape(acc, rows, out);
+                            List<Value> next = new ArrayList<>();
+                            next.add(bb.add(r, bb.scalar(i32, tileRows)));
+                            next.add(xv);
+                            next.add(c.arg(2));
+                            next.add(bb.dynamicUpdateSlice(c.arg(3), y, List.of(zero, r)));
+                            if (from != null) {
+                                next.add(c.arg(4));
+                            }
+                            return next;
+                        })
+                .get(3);
     }
 }
