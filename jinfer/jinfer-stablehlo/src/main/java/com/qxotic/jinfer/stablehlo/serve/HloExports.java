@@ -177,7 +177,7 @@ public final class HloExports {
         // on the device, see Quant#SCALE_BARRIERS); XLA exports keep them. Qwen4-35B on IREE with
         // RAW: decode -16 %, prefill_32 time and peak memory unchanged (the frontier gates bound
         // it), so set it for a RAW package that only IREE runs. No gain with RAW_FUSED, which has
-        // few tile loops left.
+        // few tile loops left and whose planes keep their barrier (Quant#planes).
         boolean barriers = !"1".equals(System.getenv("JINFER_NO_SCALE_BARRIERS"));
         ScopedValue.Carrier c = ScopedValue.where(Quant.SCALE_BARRIERS, barriers);
         // JINFER_BLOCKED_TILES=1: long tile loops as two nested ones, for a RAW package that only

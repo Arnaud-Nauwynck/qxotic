@@ -423,6 +423,31 @@ public class QuantTest {
         }
     }
 
+    /**
+     * The planes are the same program with {@link Quant#SCALE_BARRIERS} false: without the barrier
+     * IREE no longer fuses the Q6_K decode into the dot.
+     */
+    @ParameterizedTest
+    @EnumSource(
+            value = Quant.Format.class,
+            names = {"Q4_K", "Q5_K", "Q6_K"})
+    void planesKeepTheirScaleBarrier(Quant.Format f) throws Exception {
+        String[] text = new String[2];
+        for (int k = 0; k < 2; k++) {
+            HloModule m = new HloModule();
+            HloFunction fn = m.function("main");
+            var w = fn.arg("w", Quant.storage(f, 8, 512));
+            var x = fn.arg("x", Hlo.f32(new float[512], 1, 512).type());
+            var b = fn.body();
+            fn.returns(
+                    ScopedValue.where(Quant.SCALE_BARRIERS, k == 0)
+                            .call(() -> Linear.applyPlanes(b, x, Quant.planes(b, f, w))));
+            text[k] = MlirPrinter.print(m.build());
+        }
+        assertEquals(1, count(text[1], "stablehlo.optimization_barrier"));
+        assertEquals(text[0], text[1]);
+    }
+
     private static int count(String text, String op) {
         int n = 0;
         for (int i = text.indexOf(op); i >= 0; i = text.indexOf(op, i + 1)) {
