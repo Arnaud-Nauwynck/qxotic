@@ -256,14 +256,17 @@ public final class Quant {
     /**
      * {@code stored} ({@code [L..., out, nb, blockBytes]}, {@code L} any leading batch dims) as
      * planes for a contraction that fuses the decode (IREE, {@code Linear.applyPlanes}, {@code
-     * Linear.batchedPlanes}): plane {@code h} is {@code [L..., out, P, 32]} f32, with {@code P = nb
-     * · 8 / n} for {@code n} planes: element {@code [.., r, (8/n)·b + g, e]} of plane {@code h} is
-     * element {@code 32·(g·n + h) + e} of block {@code b}. Q4_K: {@code n = 2} (the low, {@code h =
-     * 0}, or high nibble of byte {@code 32g + e}). Q6_K: {@code n = 4} (see {@link #q6kPlanes}).
-     * Each plane is decoded from the i8 bytes by i8 operations only ({@code q & 15}, {@code q >>>
-     * 4}), its scales of a lower rank: IREE clones such a "bit-extend" decode into the
-     * contraction's dispatch, so the f32 weight is never written; an i32 operand of full rank (the
-     * {@code iota} shift of {@link #nibble}) or a reshape between decode and dot stops it.
+     * Linear.batchedPlanes}): {@code n} planes {@code [L..., out, P, w]} f32, the planes taking
+     * turns every 32 elements and each such run being {@code 32 / w} groups. {@code w} is the span
+     * of one scale, so that every scale has the shape {@code [L..., out, P]}. Q4_K, Q5_K: {@code n
+     * = 2, w = 32}, element {@code [.., r, 4b + g, e]} of plane {@code h} is element {@code 32·(2g
+     * + h) + e} of block {@code b} (the low, {@code h = 0}, or high nibble of byte {@code 32g +
+     * e}). Q6_K: {@code n = 4, w = 16} (see {@link #q6kPlanes}). Each plane is decoded from the i8
+     * bytes by i8 operations only ({@code q & 15}, {@code q >>> 4}), its scales of a lower rank:
+     * IREE clones such a "bit-extend" decode into the contraction's dispatch, so the f32 weight is
+     * never written; an i32 operand of full rank (the {@code iota} shift of {@link #nibble}) or a
+     * reshape between decode and dot stops it, also the reshape left by a scale broadcast over a
+     * part of the last axis.
      */
     public static Value[] planes(HloBuilder b, Format f, Value stored) {
         if (!hasPlanes(f)) {
@@ -353,44 +356,46 @@ public final class Quant {
     }
 
     /**
-     * Q6_K planes, four of them ({@code p = 2a + c}), each {@code [L..., out, nb·2, 32]}: group
-     * {@code 2b + h} holds the 32 elements {@code 128h + 64a + 32c + e} of block {@code b} (element
-     * {@code (h, a, c, e)} as in {@link #q6_k}). Plane {@code p} takes the nibble {@code a} of
-     * {@code ql[64h + 32c + e]} and the 2-bit field {@code 4a + 2c} of {@code qh[32h + e]}: static
-     * shifts of i8 bytes, and the scale {@code sc[8h + 2k + half]} ({@code k = 2a + c}, {@code half
-     * = e / 16}) broadcast over 16 elements. No iota, no concatenate.
+     * Q6_K planes, four of them ({@code k = 2a + c}), each {@code [L..., out, nb·4, 16]}: group
+     * {@code 4b + 2h + s} holds the 16 elements {@code 128h + 64a + 32c + 16s + e} of block {@code
+     * b} (as in {@link #q6_k}), which share the scale {@code sc[8h + 2k + s]}. Plane {@code k}
+     * takes the nibble {@code a} of {@code ql[64h + 32c + 16s + e]} and the 2-bit field {@code 4a +
+     * 2c} of {@code qh[32h + 16s + e]}: static shifts of i8 bytes. No iota, no concatenate. With
+     * groups of 32 the two scales of a group make IREE decode {@code [.., 2, 16]} and reshape it
+     * before the dot, which then reads a materialized f32 weight.
      */
     private static Value[] q6kPlanes(HloBuilder b, Value stored, long[] lead) {
         long[] out = Arrays.copyOf(lead, lead.length - 1); // [L..., out]
         long nb = lead[lead.length - 1];
         int m = out.length; // axis of nb; h is m + 1, c or k is m + 2
-        long[] g2 = dims(out, nb * 2, 32);
-        Value ql = b.reshape(bytes(b, stored, 0, 128), dims(out, nb, 2, 2, 32)); // [h, c, e]
-        Value qh = b.reshape(bytes(b, stored, 128, 192), g2); // [h, e]
+        long[] ps = dims(out, nb * 4, 16);
+        long[] small = dims(out, nb * 4);
+        Value ql = b.reshape(bytes(b, stored, 0, 128), dims(out, nb, 2, 2, 32)); // [h, c, 16s + e]
+        Value qh = b.reshape(bytes(b, stored, 128, 192), ps); // [h, s, e]
         Value d = f16(b, stored, 208, lead); // [lead]
         Value sc = b.convert(bytes(b, stored, 192, 208), FloatType.F32); // [lead..., 16]
-        // s[.., b, h, k, half] = d · sc[8h + 2k + half]
-        Value s = b.reshape(b.mul(expand(b, d, dims(lead, 16)), sc), dims(out, nb, 2, 4, 2));
+        // scales[.., b, h, k, s] = d · sc[8h + 2k + s]
+        Value scales = b.reshape(b.mul(expand(b, d, dims(lead, 16)), sc), dims(out, nb, 2, 4, 2));
+        // behind a barrier: IREE otherwise merges this product into the decode, whose axes it then
+        // splits into (block, h, s), and the reshape back to groups stops the fusion
+        scales = perBlock(b, null, scales).get(0);
         Value[] planes = new Value[4];
         for (int a = 0; a < 2; a++) {
             for (int c = 0; c < 2; c++) {
                 int k = 2 * a + c;
-                Value qlc = b.reshape(b.sliceAxis(ql, m + 2, c, c + 1), g2);
+                Value qlc = b.reshape(b.sliceAxis(ql, m + 2, c, c + 1), ps);
                 Value nib =
                         a == 0
                                 ? b.and(qlc, b.splatLike(qlc, 15))
-                                : b.and(
-                                        b.shiftRightLogical(qlc, b.splatLike(qlc, 4)),
-                                        b.splatLike(qlc, 15));
+                                : b.shiftRightLogical(qlc, b.splatLike(qlc, 4));
                 Value hi =
                         b.and(
                                 b.shiftRightLogical(qh, b.splatLike(qh, 4 * a + 2 * c)),
                                 b.splatLike(qh, 3));
                 Value q =
                         b.sub(b.or(nib, b.shiftLeft(hi, b.splatLike(hi, 4))), b.splatLike(hi, 32));
-                Value sk = b.reshape(b.sliceAxis(s, m + 2, k, k + 1), dims(out, nb, 2, 2));
-                Value skE = b.reshape(expand(b, sk, dims(out, nb, 2, 2, 16)), g2);
-                planes[2 * a + c] = b.mul(b.convert(q, FloatType.F32), skE);
+                Value sk = b.reshape(b.sliceAxis(scales, m + 2, k, k + 1), small);
+                planes[k] = b.mul(b.convert(q, FloatType.F32), expand(b, sk, ps));
             }
         }
         return planes;
