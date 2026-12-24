@@ -30,6 +30,7 @@ import com.qxotic.jinfer.stablehlo.models.qwen35.PrismRotation;
 import com.qxotic.jinfer.stablehlo.models.qwen35.Qwen35HloCheckpoints;
 import com.qxotic.jinfer.stablehlo.models.qwen35.Qwen35HloExporter;
 import com.qxotic.jinfer.stablehlo.models.qwen4exp.Qwen4ExpHloExporter;
+import com.qxotic.jinfer.stablehlo.nn.Linear;
 import com.qxotic.jinfer.stablehlo.nn.Qsa;
 import com.qxotic.jinfer.stablehlo.nn.Quant;
 import com.qxotic.jinfer.stablehlo.program.ExportedModel;
@@ -179,6 +180,12 @@ public final class HloExports {
         // few tile loops left.
         boolean barriers = !"1".equals(System.getenv("JINFER_NO_SCALE_BARRIERS"));
         ScopedValue.Carrier c = ScopedValue.where(Quant.SCALE_BARRIERS, barriers);
+        // JINFER_BLOCKED_TILES=1: long tile loops as two nested ones, for a RAW package that only
+        // IREE runs (it copies the loop's output every iteration, see Linear#BLOCKED_TILES):
+        // Qwen4-35B decode -19 to -30 % on top of JINFER_NO_SCALE_BARRIERS=1, same logits
+        if ("1".equals(System.getenv("JINFER_BLOCKED_TILES"))) {
+            c = c.where(Linear.BLOCKED_TILES, true);
+        }
         // JINFER_QSA_STABLE_TIES=1: Qsa.select as a stable top-k (no tie replay loop)
         if ("1".equals(System.getenv("JINFER_QSA_STABLE_TIES"))) {
             c = c.where(Qsa.TIE_REPLAY, false);

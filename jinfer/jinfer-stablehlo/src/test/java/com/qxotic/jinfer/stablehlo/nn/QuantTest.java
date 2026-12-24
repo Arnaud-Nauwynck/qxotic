@@ -14,11 +14,13 @@ import com.qxotic.jota.memory.MemoryView;
 import com.qxotic.jota.stablehlo.attr.DenseElementsAttr;
 import com.qxotic.jota.stablehlo.interpret.Tensor;
 import com.qxotic.jota.stablehlo.ir.Program;
+import com.qxotic.jota.stablehlo.text.MlirPrinter;
 import com.qxotic.jota.stablehlo.type.TensorType;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.util.Arrays;
 import java.util.Random;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -257,6 +259,55 @@ public class QuantTest {
                                     .get(0));
         }
         Hlo.assertClose(y[0], y[1], 1e-5, 1e-5);
+    }
+
+    /** {@link Linear#BLOCKED_TILES}: the two nested tile loops give the single loop's bits. */
+    @ParameterizedTest
+    @EnumSource(
+            value = Quant.Format.class,
+            names = {"Q4_K", "Q6_K"})
+    void blockedTilesMatchOneLoop(Quant.Format f) {
+        long out = 2 * Linear.MIN_BLOCKED_TILES, in = 256;
+        int rows = 2;
+        Random r = new Random(7);
+        TensorType st = Quant.storage(f, out, in);
+        byte[] raw = randomBlocks(f, out * in / f.elementsPerBlock(), r);
+        float[] x = new float[Math.toIntExact(rows * in)];
+        for (int i = 0; i < x.length; i++) {
+            x[i] = r.nextFloat() * 2 - 1;
+        }
+        TensorType xt = TensorType.of(com.qxotic.jota.stablehlo.type.FloatType.F32, rows, in);
+        float[][] y = new float[2][];
+        for (int v = 0; v < 2; v++) {
+            HloModule m = new HloModule();
+            HloFunction fn = m.function("main");
+            var w = fn.arg("w", st);
+            var xv = fn.arg("x", xt);
+            var b = fn.body();
+            fn.returns(
+                    ScopedValue.where(Linear.BLOCKED_TILES, v == 1)
+                            .call(() -> Linear.applyTiled(b, xv, f, w, 2)));
+            Program p = m.build();
+            Hlo.assertVerifies(p);
+            assertEquals(1 + v, MlirPrinter.print(p).split("stablehlo\\.while").length - 1);
+            y[v] =
+                    Hlo.toFloats(
+                            Hlo.run(
+                                            p,
+                                            "main",
+                                            Tensor.of(new DenseElementsAttr(st, raw, false)),
+                                            Hlo.f32(x, rows, in))
+                                    .get(0));
+        }
+        assertArrayEquals(y[0], y[1]);
+    }
+
+    @Test
+    void blockRowsSplitsLongLoopsNearTheSquareRoot() {
+        assertEquals(97 * 32, Linear.blockRows(248320, 32));
+        assertEquals(24 * 32, Linear.blockRows(12288, 32));
+        assertEquals(2048, Linear.blockRows(2048, 32));
+        assertEquals(257 * 32, Linear.blockRows(257 * 32, 32)); // prime: one loop
     }
 
     /**

@@ -404,7 +404,8 @@ public final class Quant {
      * Bound to false, the per-block values are not put behind an optimization_barrier (the gate
      * stays). XLA wants the barrier; IREE splits every tiled-projection iteration at it into two
      * command buffers with a blocking host wait between them (29k waits per Qwen4-35B decode
-     * token), and then copies the whole loop accumulator each iteration. Default true.
+     * token). The copy of the loop's accumulator each iteration is not the barrier's doing: see
+     * {@link Linear#BLOCKED_TILES}. Default true.
      */
     public static final ScopedValue<Boolean> SCALE_BARRIERS = ScopedValue.newInstance();
 
