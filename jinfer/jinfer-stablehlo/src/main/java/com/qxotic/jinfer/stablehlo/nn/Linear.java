@@ -58,23 +58,22 @@ public final class Linear {
 
     /**
      * {@code x · Wᵀ} ({@code x [T, in]}) for a weight given as {@code Quant.planes} ({@code [out,
-     * P, w]} each, {@code n} planes, {@code w} 32 or 16, {@code in = n·P·w}): {@code x} viewed as
-     * {@code [T, in / 32n, n, 32 / w, w]}, plane {@code h} contracted with its slice {@code h} as a
-     * {@code dot_general} batched over the {@code P} groups and contracted over the {@code w}
-     * ({@code [P, out, T]}), the planes added, summed over {@code P} and transposed to {@code [T,
-     * out]}. One batch axis and one contracting axis, and no reshape of the plane, is what lets
-     * IREE fuse the decode into the contraction (with the mmt4d ukernels off: {@code
+     * P, w]} each, {@code n} planes, {@code P} blocks of {@code n·w} elements): {@code x} viewed as
+     * {@code [T, P, n, w]}, plane {@code k} contracted with its slice {@code k} as a {@code
+     * dot_general} batched over the {@code P} blocks and contracted over the {@code w} ({@code [P,
+     * out, T]}), the planes added, summed over {@code P} and transposed to {@code [T, out]}. One
+     * batch axis and one contracting axis, and no reshape of the plane, is what lets IREE fuse the
+     * decode into the contraction (with the mmt4d ukernels off: {@code
      * --iree-llvmcpu-enable-ukernels=none}).
      */
     public static Value applyPlanes(HloBuilder b, Value x, Value... planes) {
         long[] pd = HloBuilder.dims(planes[0]);
-        long groups = pd[1], width = pd[2], t = HloBuilder.dims(x)[0];
+        long blocks = pd[1], width = pd[2], t = HloBuilder.dims(x)[0];
         int n = planes.length;
-        // the planes take turns every 32 elements, each run of 32 being 32 / width groups
-        Value xv = b.reshape(x, t, groups * width / 32, n, 32 / width, width);
+        Value xv = b.reshape(x, t, blocks, n, width);
         Value sum = null;
         for (int h = 0; h < n; h++) {
-            Value xh = b.reshape(b.sliceAxis(xv, 2, h, h + 1), t, groups, width);
+            Value xh = b.reshape(b.sliceAxis(xv, 2, h, h + 1), t, blocks, width);
             Value p =
                     b.dotGeneral(
                             planes[h],
@@ -92,19 +91,19 @@ public final class Linear {
     /**
      * {@link #applyPlanes} per batch: {@code a [G, R, in]} against planes {@code [G, out, P, w]}
      * each (a gathered expert stack's planes), giving {@code [G, out, R]}. Batch {@code G} and
-     * group {@code P} are batch axes of one {@code dot_general} per plane, the {@code w}
+     * block {@code P} are batch axes of one {@code dot_general} per plane, the {@code w}
      * contracted.
      */
     public static Value batchedPlanes(HloBuilder b, Value a, Value... planes) {
         long[] pd = HloBuilder.dims(planes[0]);
-        long g = pd[0], groups = pd[2], width = pd[3];
+        long g = pd[0], blocks = pd[2], width = pd[3];
         long[] ad = HloBuilder.dims(a);
         long r = ad[1];
         int n = planes.length;
-        Value av = b.reshape(a, g, r, groups * width / 32, n, 32 / width, width);
+        Value av = b.reshape(a, g, r, blocks, n, width);
         Value sum = null;
         for (int h = 0; h < n; h++) {
-            Value xh = b.reshape(b.sliceAxis(av, 3, h, h + 1), g, r, groups, width);
+            Value xh = b.reshape(b.sliceAxis(av, 3, h, h + 1), g, r, blocks, width);
             Value p =
                     b.dotGeneral(
                             planes[h],
