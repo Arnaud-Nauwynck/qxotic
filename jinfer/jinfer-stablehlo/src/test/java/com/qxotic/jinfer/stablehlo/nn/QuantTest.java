@@ -438,7 +438,11 @@ public class QuantTest {
         HloFunction fn = m.function("main");
         TensorType st = Quant.storage(Quant.Format.Q6_K, 3, 512);
         var b = fn.body();
-        fn.returns(Quant.planes(b, Quant.Format.Q6_K, fn.arg("w", st))[3]);
+        var plane = Quant.planes(b, Quant.Format.Q6_K, fn.arg("w", st))[3];
+        // one scale per group of 16: a scale over a part of the last axis is not fused by IREE
+        org.junit.jupiter.api.Assertions.assertArrayEquals(
+                new long[] {3, 8, 16}, com.qxotic.jinfer.stablehlo.build.HloBuilder.dims(plane));
+        fn.returns(plane);
         String text = com.qxotic.jota.stablehlo.text.MlirPrinter.print(m.build());
         org.junit.jupiter.api.Assertions.assertFalse(
                 text.contains("stablehlo.concatenate"), "Q6_K planes concatenate");
