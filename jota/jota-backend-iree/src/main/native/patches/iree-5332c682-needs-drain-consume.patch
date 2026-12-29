@@ -1,0 +1,48 @@
+--- a/runtime/src/iree/task/worker.c
++++ b/runtime/src/iree/task/worker.c
+@@ -758,6 +758,13 @@
+       };
+       iree_task_process_drain_result_t result;
+       memset(&result, 0, sizeof(result));
++      // Consume the wake signal before looking for work, never after leaving
++      // the slot: a drainer that consumes it late can steal the signal meant for
++      // a drainer that entered since and found nothing yet.
++      if (iree_atomic_load(&process->needs_drain, iree_memory_order_relaxed)) {
++        iree_atomic_exchange(&process->needs_drain, 0,
++                             iree_memory_order_acq_rel);
++      }
+       iree_status_t status = process->drain(process, &worker_context, &result);
+       if (!iree_status_is_ok(status)) {
+         iree_task_process_report_error(process, status);
+@@ -863,24 +870,21 @@
+       //      that elected to stay active without useful work.
+       //   4. global needs_drain — the shared publication from peer drainers
+       //      (via the sticky store above) and from external
+-      //      schedule_process callers. We consume this with an exchange so
+-      //      future activations start from a clean slate.
++      //      schedule_process callers. It is only read here: it is consumed
++      //      before draining, by whoever goes on to look for the work. This
++      //      drainer may be delayed since it left the slot, and consuming the
++      //      signal now could take it from a later drainer that looked before
++      //      the work was published and is about to release the slot.
+       //
+       // Warm retainers are not part of needs_drain: their slot lifetime claim
+       // is carried by process->warm_retainers. As long as any warm worker
+       // exists, release is skipped even when no immediate drain pass is
+       // requested.
+-      //
+-      // A did_work=true last drainer skips the exchange and leaves
+-      // needs_drain set for the next pass to consume; worst case this is
+-      // one extra no-work drain before the process actually releases. A
+-      // did_work=false last drainer must consume the global flag to avoid
+-      // missing a cross-drainer wake signal.
+       bool needs_drain = drained_process_work || drained_process_keep_active;
+       if (!is_terminal) {
+         if (!needs_drain) {
+-          needs_drain = iree_atomic_exchange(&process->needs_drain, 0,
+-                                             iree_memory_order_acq_rel) != 0;
++          needs_drain = iree_atomic_load(&process->needs_drain,
++                                         iree_memory_order_acquire) != 0;
+         }
+         if (!needs_drain) {
+           needs_drain = iree_atomic_exchange(&process->retain_drain, 0,

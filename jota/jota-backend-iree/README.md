@@ -35,6 +35,8 @@ git -C iree submodule update --init --depth 1 third_party/flatcc
 git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-tlsf-pool-scan-slabs.patch
 # fixes a rare hang on local-task (see "Compute-slot release race" below):
 git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-compute-slot-release-aba.patch
+# second half of the same hang, on top of the previous patch:
+git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-needs-drain-consume.patch
 # optional: caches the VM's per-dispatch export lookup by name (Qwen4-35B: lookup time 327 -> 43 ms a decode token, decode token time unchanged):
 git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-export-cache.patch
 ```
@@ -105,6 +107,13 @@ Compiled modules are cached under `<KernelCachePaths.versionRoot()>/iree/<hash>.
   If that worker left meaning to come back (its reason is only in its local state, having consumed `needs_drain` / `retain_drain`), the first worker still put the process to sleep, with an unfinished command buffer in `compute_current`.
   `src/main/native/patches/iree-5332c682-compute-slot-release-aba.patch` also advances the tag on every entry, so an outdated release fails and the later worker decides.
   `src/main/native/patches/iree-compute-slot-release-repro.py` reproduces the hang with the stock pip runtime (a race: allow 15 minutes or more). Reported upstream: https://github.com/iree-org/iree/issues/25560; drop the patch once a fixed revision is used for both compiler and runtime.
+  That patch is not enough by itself: the loop below still hung once in 102 opens of Qwen4-35B decode with it.
+  The last drainer also consumed `needs_drain` after it had left the slot.
+  Delayed there, it could take the signal published for a later drainer that had looked before the new command buffer was installed, and that drainer then released the slot.
+  The dump at the hang shows the buffer in `compute_current` with no worker ever having drained it.
+  `src/main/native/patches/iree-5332c682-needs-drain-consume.patch` consumes the flag before draining and only reads it after leaving.
+  With a 2 us busy-wait after leaving the slot, the reproducer's loop in `iree-run-module` hung 4 of 4 runs without the second patch and 0 of 4 with it.
+  Not reported upstream yet.
 - **Proactor pool.** Since IREE 3.14, HAL devices need an async proactor pool in their create params; `jota_iree_rt_device_create` creates one, as `iree_runtime_instance_try_create_default_device` does.
 
 ## Tests
