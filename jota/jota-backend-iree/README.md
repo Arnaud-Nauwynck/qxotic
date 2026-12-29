@@ -35,6 +35,8 @@ git -C iree submodule update --init --depth 1 third_party/flatcc
 git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-tlsf-pool-scan-slabs.patch
 # fixes a rare hang on local-task (see "Compute-slot release race" below):
 git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-compute-slot-release-aba.patch
+# optional: caches the VM's per-dispatch export lookup by name (Qwen4-35B: lookup time 327 -> 43 ms a decode token, decode token time unchanged):
+git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-export-cache.patch
 ```
 
 With Maven, which also packages the library in the jar under `META-INF/native/<os>/<arch>/` (it is then found without any setting, extracted once to the jota cache):
