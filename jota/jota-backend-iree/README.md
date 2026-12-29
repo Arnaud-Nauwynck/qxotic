@@ -37,6 +37,8 @@ git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-t
 git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-compute-slot-release-aba.patch
 # second half of the same hang, on top of the previous patch:
 git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-needs-drain-consume.patch
+# fixes another rare hang on local-task (see "Stranded recording" below):
+git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-pending-recording-strand.patch
 # optional: caches the VM's per-dispatch export lookup by name (Qwen4-35B: lookup time 327 -> 43 ms a decode token, decode token time unchanged):
 git -C iree apply $PWD/jota-backend-iree/src/main/native/patches/iree-5332c682-export-cache.patch
 ```
@@ -107,12 +109,18 @@ Compiled modules are cached under `<KernelCachePaths.versionRoot()>/iree/<hash>.
   If that worker left meaning to come back (its reason is only in its local state, having consumed `needs_drain` / `retain_drain`), the first worker still put the process to sleep, with an unfinished command buffer in `compute_current`.
   `src/main/native/patches/iree-5332c682-compute-slot-release-aba.patch` also advances the tag on every entry, so an outdated release fails and the later worker decides.
   `src/main/native/patches/iree-compute-slot-release-repro.py` reproduces the hang with the stock pip runtime (a race: allow 15 minutes or more). Reported upstream: https://github.com/iree-org/iree/issues/25560; drop the patch once a fixed revision is used for both compiler and runtime.
-  That patch is not enough by itself: the loop below still hung once in 102 opens of Qwen4-35B decode with it.
+  That patch is not enough by itself: with it, Qwen4-35B decode still hung on the 102nd of a series of fresh JVM runs.
   The last drainer also consumed `needs_drain` after it had left the slot.
   Delayed there, it could take the signal published for a later drainer that had looked before the new command buffer was installed, and that drainer then released the slot.
   The dump at the hang shows the buffer in `compute_current` with no worker ever having drained it.
   `src/main/native/patches/iree-5332c682-needs-drain-consume.patch` consumes the flag before draining and only reads it after leaving.
   With a 2 us busy-wait after leaving the slot, the reproducer's loop in `iree-run-module` hung 4 of 4 runs without the second patch and 0 of 4 with it.
+  Not reported upstream yet.
+- **Stranded recording: another `local-task` hang (IREE bug, 5332c682).** Same symptom as above, but no compute slot is occupied and the recording sits in `compute_pending` with `compute_current` empty.
+  In `hal/drivers/local_task/task_queue.c`, an idle drainer holds the `compute_current` publication lock after finding `compute_pending` empty.
+  A submitter that fails to take the lock pushes to `compute_pending`; a third worker consumes `needs_drain`, sees the lock held and leaves; the slot is released.
+  `src/main/native/patches/iree-5332c682-pending-recording-strand.patch` moves every pending-to-current hop under the lock and has the submitter promote its own recording after pushing it.
+  With a 2 us busy-wait inside the lock when `compute_pending` is empty, the same loop in `iree-run-module` hung 4 of 4 runs without the patch and 0 of 4 with it.
   Not reported upstream yet.
 - **Proactor pool.** Since IREE 3.14, HAL devices need an async proactor pool in their create params; `jota_iree_rt_device_create` creates one, as `iree_runtime_instance_try_create_default_device` does.
 

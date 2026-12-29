@@ -1,0 +1,58 @@
+--- a/runtime/src/iree/hal/drivers/local_task/task_queue.c
++++ b/runtime/src/iree/hal/drivers/local_task/task_queue.c
+@@ -1331,6 +1331,26 @@
+   return did_store;
+ }
+ 
++// Waits for the publication lock and promotes one pending recording if no
++// recording is active. Every move from pending to current holds that lock, so
++// after pushing to pending either this promotes, or the current recording's
++// completion will.
++static void iree_hal_task_queue_publish_pending_if_idle(
++    iree_hal_task_queue_t* queue) {
++  int64_t prior_revision =
++      iree_hal_task_queue_begin_compute_current_update(queue);
++  if (iree_atomic_load(&queue->compute_current, iree_memory_order_relaxed) ==
++      IREE_HAL_TASK_QUEUE_COMPUTE_CURRENT_NULL) {
++    iree_hal_task_queue_compute_item_t* next =
++        iree_hal_task_queue_compute_item_slist_pop(&queue->compute_pending);
++    if (next) {
++      iree_atomic_store(&queue->compute_current, (intptr_t)next,
++                        iree_memory_order_release);
++    }
++  }
++  iree_hal_task_queue_end_compute_current_update(queue, prior_revision);
++}
++
+ // Promotes one pending recording into compute_current if no recording is
+ // currently active. Returns true if compute_current is non-NULL after the
+ // locked check/promotion and false only if both compute_current and
+@@ -1546,6 +1566,9 @@
+     // Slot busy (a recording is still being drained). Buffer in pending —
+     // the completer will promote it when the current recording finishes.
+     iree_hal_task_queue_compute_item_slist_push(&queue->compute_pending, item);
++    // The publication lock may have been held by a drainer that had already
++    // found pending empty, and then nobody would look at this item again.
++    iree_hal_task_queue_publish_pending_if_idle(queue);
+   }
+ 
+   // Schedule the compute process (places in executor slot on first call,
+@@ -2187,9 +2210,17 @@
+ // result consumption, operation completion/failure, and teardown.
+ static void iree_hal_task_queue_compute_item_publish_next(
+     iree_hal_task_queue_t* queue) {
++  // Pop under the publication lock: popping first and storing NULL afterwards
++  // would miss an item pushed in between.
++  int64_t prior_revision =
++      iree_hal_task_queue_begin_compute_current_update(queue);
+   iree_hal_task_queue_compute_item_t* next =
+       iree_hal_task_queue_compute_item_slist_pop(&queue->compute_pending);
+-  iree_hal_task_queue_store_compute_current(queue, next);
++  iree_atomic_store(
++      &queue->compute_current,
++      next ? (intptr_t)next : IREE_HAL_TASK_QUEUE_COMPUTE_CURRENT_NULL,
++      iree_memory_order_release);
++  iree_hal_task_queue_end_compute_current_update(queue, prior_revision);
+   if (next) {
+     // Publishing a new current item from inside the already-running compute
+     // process must reschedule that same process through the executor's normal
