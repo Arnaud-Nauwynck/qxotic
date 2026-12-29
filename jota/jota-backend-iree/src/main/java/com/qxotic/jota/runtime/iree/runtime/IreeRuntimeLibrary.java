@@ -72,6 +72,9 @@ public final class IreeRuntimeLibrary {
     /** ABI 3, null before: {@code jota_iree_rt_buffer_view_upload}. */
     final MethodHandle bufferViewUpload;
 
+    /** Null in a library built before it: {@code jota_iree_rt_parse_flags}. */
+    final MethodHandle parseFlags;
+
     private final int abi;
 
     private IreeRuntimeLibrary(Path path) {
@@ -95,6 +98,13 @@ public final class IreeRuntimeLibrary {
         statusCode =
                 bind.apply("jota_iree_rt_status_code", FunctionDescriptor.of(JAVA_INT, ADDRESS));
         free = bind.apply("jota_iree_rt_free", FunctionDescriptor.ofVoid(ADDRESS));
+        parseFlags =
+                lookup.find("jota_iree_rt_parse_flags")
+                        .map(
+                                symbol ->
+                                        linker.downcallHandle(
+                                                symbol, FunctionDescriptor.of(ADDRESS, ADDRESS)))
+                        .orElse(null);
         instanceCreate =
                 bind.apply("jota_iree_rt_instance_create", FunctionDescriptor.of(ADDRESS, ADDRESS));
         instanceRelease =

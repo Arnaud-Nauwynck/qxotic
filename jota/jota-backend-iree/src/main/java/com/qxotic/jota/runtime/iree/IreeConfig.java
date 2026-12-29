@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 
 /**
  * IREE backend settings, read through {@link JotaConfig}: each key can be set with {@code -Dkey},
@@ -70,6 +71,12 @@ public record IreeConfig(
      */
     public static final String DRIVER = "jota.iree.driver";
 
+    /**
+     * Number of {@code local-task} worker threads (IREE {@code --task_topology_group_count}); unset:
+     * IREE's choice from the CPU topology. Process-wide: it stays set for later devices.
+     */
+    public static final String TASK_WORKERS = "jota.iree.task.workers";
+
     /** Program encoding sent to the compiler: {@code text} (default) or {@code portable}. */
     public static final String FORMAT = "jota.iree.format";
 
@@ -83,6 +90,20 @@ public record IreeConfig(
     static final String DEFAULT_TARGET_DEVICE = "local";
     static final String DEFAULT_TARGET_BACKENDS = "llvm-cpu";
     static final String DEFAULT_TARGET_CPU = "host";
+
+    /** The configured {@link #TASK_WORKERS}, a positive integer. */
+    public static OptionalInt taskWorkers(JotaConfig config) {
+        Optional<String> value = config.get(TASK_WORKERS);
+        if (value.isEmpty()) {
+            return OptionalInt.empty();
+        }
+        String text = value.get().trim();
+        if (!text.matches("[1-9][0-9]{0,3}")) {
+            throw new IllegalArgumentException(
+                    TASK_WORKERS + " must be a positive integer: " + text);
+        }
+        return OptionalInt.of(Integer.parseInt(text));
+    }
 
     public static IreeConfig load() {
         return from(JotaConfig.global());

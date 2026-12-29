@@ -40,8 +40,9 @@ void jota_iree_rt_free(void* ptr) { iree_allocator_free(iree_allocator_system(),
 // JOTA_IREE_RT_FLAGS, space separated, e.g. "--task_worker_spin_us=50 --task_topology_group_count=4".
 // The local-task driver reads its task topology and worker spin from these process-wide flags when
 // it creates its device, so they must be parsed before iree_runtime_instance_create.
-static iree_status_t jota_iree_rt_parse_env_flags(void) {
-  const char* spec = getenv("JOTA_IREE_RT_FLAGS");
+// Also used by the binding, before the instance is created, for settings it has a key for
+// (jota.iree.task.workers). The flags are process-wide and stay set.
+iree_status_t jota_iree_rt_parse_flags(const char* spec) {
   if (!spec || !*spec) return iree_ok_status();
   char* copy = strdup(spec);
   if (!copy) return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "strdup");
@@ -57,6 +58,10 @@ static iree_status_t jota_iree_rt_parse_env_flags(void) {
       iree_flags_parse(IREE_FLAGS_PARSE_MODE_UNDEFINED_OK, &argc, &argv);
   free(copy);
   return status;
+}
+
+static iree_status_t jota_iree_rt_parse_env_flags(void) {
+  return jota_iree_rt_parse_flags(getenv("JOTA_IREE_RT_FLAGS"));
 }
 
 // Instance with all compiled-in drivers registered.

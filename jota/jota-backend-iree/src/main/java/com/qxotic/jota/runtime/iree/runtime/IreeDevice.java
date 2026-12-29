@@ -3,9 +3,12 @@ package com.qxotic.jota.runtime.iree.runtime;
 import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
+import com.qxotic.jota.runtime.iree.IreeConfig;
+import com.qxotic.jota.runtime.iree.JotaConfig;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.OptionalInt;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -36,6 +39,20 @@ public final class IreeDevice implements AutoCloseable {
         var d = new IreeDevice(lib, uri);
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment out = arena.allocate(ADDRESS);
+            OptionalInt workers = IreeConfig.taskWorkers(JotaConfig.global());
+            if (workers.isPresent()) {
+                if (lib.parseFlags == null) {
+                    throw new IreeRuntimeException(
+                            IreeConfig.TASK_WORKERS
+                                    + " needs a newer "
+                                    + lib.path()
+                                    + ": rebuild src/main/native");
+                }
+                String flag = "--task_topology_group_count=" + workers.getAsInt();
+                lib.check(
+                        (MemorySegment) lib.parseFlags.invokeExact(arena.allocateFrom(flag)),
+                        "IREE runtime flags " + flag);
+            }
             lib.check((MemorySegment) lib.instanceCreate.invokeExact(out), "IREE instance create");
             d.instance = out.get(ADDRESS, 0);
             lib.check(

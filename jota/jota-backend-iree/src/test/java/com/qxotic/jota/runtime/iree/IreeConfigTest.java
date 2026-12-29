@@ -119,4 +119,17 @@ class IreeConfigTest {
         props.setProperty(IreeConfig.COMPILER_LIB, tmp.toString());
         assertEquals(lib, config(props, Map.of()).compilerLibrary().orElseThrow());
     }
+
+    @Test
+    void taskWorkersIsUnsetOrAPositiveInteger() {
+        var props = new Properties();
+        JotaConfig config = JotaConfig.of(props, Map.of(), null, null);
+        assertTrue(IreeConfig.taskWorkers(config).isEmpty());
+        props.setProperty(IreeConfig.TASK_WORKERS, " 4 ");
+        assertEquals(4, IreeConfig.taskWorkers(config).getAsInt());
+        for (String bad : new String[] {"0", "-1", "four", "4 --x=1"}) {
+            props.setProperty(IreeConfig.TASK_WORKERS, bad);
+            assertThrows(IllegalArgumentException.class, () -> IreeConfig.taskWorkers(config));
+        }
+    }
 }
