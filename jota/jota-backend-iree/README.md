@@ -74,7 +74,7 @@ In a properties file a relative path resolves against the file's directory; `~/`
 | `jota.iree.compiler.lib` | none | `libIREECompiler.so` / `.dylib` / `IREECompiler.dll`, or the directory holding it |
 | `jota.iree.runtime.lib` | packaged copy | `libjota_iree_rt.so` (see above), or the directory holding it; unset: the one packaged by `-Piree-native`, if any |
 | `jota.iree.driver` | `local-task` | HAL driver / device URI modules run on: `local-task`, `local-sync`, ... |
-| `jota.iree.task.workers` | IREE's choice | `local-task` worker threads, process-wide; fewer than the physical cores can be faster for decode |
+| `jota.iree.task.workers` | IREE's choice | `local-task` worker threads, process-wide. Fewer workers use less CPU; whether they are faster depends on the program (many tiny dispatches: yes; fused kernels: no), so measure |
 | `jota.iree.target.device` | `local` | `--iree-hal-target-device`: `local`, `cuda`, `hip`, `vulkan`, `metal` |
 | `jota.iree.target.backends` | `llvm-cpu` | backends of the `local` device: `llvm-cpu` or `vmvx` |
 | `jota.iree.target.cpu` | `host` | `--iree-llvmcpu-target-cpu` for `llvm-cpu` |
