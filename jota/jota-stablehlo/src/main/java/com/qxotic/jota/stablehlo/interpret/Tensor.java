@@ -103,6 +103,16 @@ public final class Tensor {
         return extend(bits[i], it);
     }
 
+    /**
+     * Integer value used as a start or scatter index. A {@code ui64} value of 2^63 or more, which
+     * {@link #getLong} returns as negative, saturates to 2^62: past the end of any tensor, with
+     * room to add window offsets without overflow.
+     */
+    long getIndex(int i) {
+        long v = getLong(i);
+        return v < 0 && isUnsigned() ? 1L << 62 : v;
+    }
+
     static long extend(long raw, IntegerType it) {
         int w = it.bitWidth();
         if (w == 64) {

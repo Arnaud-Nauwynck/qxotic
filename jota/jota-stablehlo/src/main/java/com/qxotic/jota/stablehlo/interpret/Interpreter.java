@@ -594,7 +594,7 @@ public final class Interpreter {
     private static long[] clampedStarts(List<Object> in, int first, long[] xd, long[] sizes) {
         long[] s = new long[xd.length];
         for (int d = 0; d < xd.length; d++) {
-            long v = t(in, first + d).getLong(0);
+            long v = t(in, first + d).getIndex(0);
             s[d] = Math.min(Math.max(v, 0), xd[d] - sizes[d]);
         }
         return s;
@@ -646,7 +646,7 @@ public final class Interpreter {
         long[] id = indices.dims();
         int rank = id.length;
         if (indexVectorDim == rank) { // implicit trailing dimension of size 1
-            return new long[] {indices.getLong((int) Tensor.ravel(batch, id))};
+            return new long[] {indices.getIndex((int) Tensor.ravel(batch, id))};
         }
         long[] pos = new long[rank];
         int b = 0;
@@ -656,7 +656,7 @@ public final class Interpreter {
         long[] v = new long[(int) id[(int) indexVectorDim]];
         for (int k = 0; k < v.length; k++) {
             pos[(int) indexVectorDim] = k;
-            v[k] = indices.getLong((int) Tensor.ravel(pos, id));
+            v[k] = indices.getIndex((int) Tensor.ravel(pos, id));
         }
         return v;
     }

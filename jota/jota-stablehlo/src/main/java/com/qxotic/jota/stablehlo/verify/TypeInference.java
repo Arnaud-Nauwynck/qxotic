@@ -553,7 +553,7 @@ public final class TypeInference {
             }
             case SelectOp op ->
                     exact(mostSpecific(List.of(op.onTrue().type(), op.onFalse().type())));
-            case ClampOp op -> exact(op.operand().type());
+            case ClampOp op -> clamp(op);
             case ConstantOp op -> {
                 if (!(op.value() instanceof DenseElementsAttr d)) {
                     yield null; // dense_resource and the like: no type at hand
@@ -1166,6 +1166,54 @@ public final class TypeInference {
                         t.elementType(),
                         inBounds == null ? null : filled(rank),
                         t.encoding()));
+    }
+
+    /**
+     * {@code inferClampOp}: the operand merged with the non-scalar {@code min} and {@code max},
+     * which may not disagree on a bound, nor pair a static size with a bounded dimension.
+     */
+    private static List<InferredType> clamp(ClampOp op) {
+        List<Type> types = new ArrayList<>();
+        types.add(tt(op.operand()));
+        for (Value v : List.of(op.min(), op.max())) {
+            if (tt(v).rank() != 0) {
+                types.add(tt(v));
+            }
+        }
+        for (int d = 0; d < tt(op.operand()).rank(); d++) {
+            long size = DYN;
+            long bound = DYN;
+            for (Type type : types) {
+                TensorType t = (TensorType) type;
+                if (d >= t.rank()) {
+                    continue; // mostSpecific reports the rank mismatch
+                }
+                if (t.dim(d) != DYN) {
+                    size = t.dim(d);
+                } else if (t.bounds() != null && t.bounds()[d] != DYN) {
+                    if (bound != DYN && bound != t.bounds()[d]) {
+                        throw error(
+                                "mismatched dimension bounds "
+                                        + bound
+                                        + " and "
+                                        + t.bounds()[d]
+                                        + " in dimension "
+                                        + d);
+                    }
+                    bound = t.bounds()[d];
+                }
+            }
+            if (size != DYN && bound != DYN) {
+                throw error(
+                        "cannot mix static dimension size "
+                                + size
+                                + " and bounded dynamic dimension with bound "
+                                + bound
+                                + " in dimension "
+                                + d);
+            }
+        }
+        return exact(mostSpecific(types));
     }
 
     private static List<InferredType> dot(DotOp op) {
