@@ -104,6 +104,26 @@ class QuantXlaBench {
                         return b.mul(f32w, f32w);
                     },
                     true);
+            // qxotic-b1i: a per-row scale, so the fused producer holds a broadcast
+            time(
+                    api,
+                    client,
+                    device,
+                    "s8 * row scale -> f32 dot",
+                    TensorType.of(IntegerType.I8, N, K),
+                    client.bufferFromHost(s8, PjrtBufferType.S8, new long[] {N, K}, device),
+                    xb,
+                    (b, w) -> {
+                        Value f32w = b.convert(w, FloatType.F32);
+                        // behind a barrier: the slice stays out of the dot fusion
+                        Value first = b.slice(w, new long[] {0, 0}, new long[] {N, 1});
+                        Value scale =
+                                b.optimizationBarrier(
+                                                b.convert(b.reshape(first, N), FloatType.F32))
+                                        .get(0);
+                        return b.mul(f32w, b.broadcastInDim(scale, new long[] {0}, N, K));
+                    },
+                    true);
             time(api, client, device, "dequant + dot", rawT, wRaw, xb, deq(f), true);
             time(
                     api,

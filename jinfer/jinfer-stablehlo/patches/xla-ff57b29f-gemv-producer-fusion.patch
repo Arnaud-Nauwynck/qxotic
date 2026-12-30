@@ -1,0 +1,63 @@
+qxotic-b1i: EXPERIMENT, not upstream. XLA:CPU ff57b29f fuses element-wise producers of the
+matrix operand into the canonical [N,1] / [1,N] GEMV dot; XTile accepts broadcast and shifts.
+
+Apply in an openxla/xla checkout at ff57b29f with `git apply`, then build
+//xla/pjrt/c:pjrt_c_api_cpu_plugin.so.
+
+QuantXlaBench 9216x2560, CPUs 0-7 (Zen 2), 2 alternating runs, ms stock -> patched:
+  bf16 -> f32 dot           28.3 / 30.2  ->  2.1 / 2.2
+  s8 * s8 -> f32 dot        31.6 / 32.5  ->  1.3 / 1.2
+  s8 * row scale -> f32 dot 29.5 / 31.3  ->  2.1 / 1.2
+  Q4_K dequant + dot        33.4 / 31.3  ->  36.6 / 33.8  (not fused)
+Output sums identical. jinfer-stablehlo tests on the patched plugin: 327 run, 0 failures,
+25 skipped. Q4_K stays unfused: the dot operand is a bitcast, and the decode holds slice,
+concatenate and bitcast-convert, which XTile rejects. The shift support is not exercised.
+
+diff --git a/xla/backends/cpu/codegen/tiled/tiled_fusion_support.cc b/xla/backends/cpu/codegen/tiled/tiled_fusion_support.cc
+index de9e63e7..4c5e841b 100644
+--- a/xla/backends/cpu/codegen/tiled/tiled_fusion_support.cc
++++ b/xla/backends/cpu/codegen/tiled/tiled_fusion_support.cc
+@@ -97,7 +97,12 @@ bool IsSupportedInstruction(const HloInstruction& inst) {
+       return ShapeUtil::IsEffectiveScalar(inst.shape());
+     case HloOpcode::kDot:
+       return IsSupportedTiledDot(inst);
++    // EXPERIMENT qxotic-b1i: broadcast and shifts for block-format decode.
+     case HloOpcode::kBroadcast:
++    case HloOpcode::kShiftLeft:
++    case HloOpcode::kShiftRightArithmetic:
++    case HloOpcode::kShiftRightLogical:
++      return true;
+     case HloOpcode::kReduce:
+     case HloOpcode::kBitcastConvert:
+     case HloOpcode::kMap:
+@@ -105,9 +110,6 @@ bool IsSupportedInstruction(const HloInstruction& inst) {
+     case HloOpcode::kSign:
+     case HloOpcode::kRoundNearestAfz:
+     case HloOpcode::kRoundNearestEven:
+-    case HloOpcode::kShiftLeft:
+-    case HloOpcode::kShiftRightArithmetic:
+-    case HloOpcode::kShiftRightLogical:
+     case HloOpcode::kClz:
+     case HloOpcode::kMulhi:
+       return false;
+diff --git a/xla/backends/cpu/transforms/cpu_instruction_fusion.cc b/xla/backends/cpu/transforms/cpu_instruction_fusion.cc
+index 8b0fe434..fb4e8aea 100644
+--- a/xla/backends/cpu/transforms/cpu_instruction_fusion.cc
++++ b/xla/backends/cpu/transforms/cpu_instruction_fusion.cc
+@@ -585,6 +585,16 @@ FusionDecision CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
+     // fusion can easily be overshadowed by the overhead of a naive GEMM
+     // algorithm in the IR.
+     const Shape& output_shape = consumer->shape();
++    // EXPERIMENT qxotic-b1i: canonical GEMV ([N,1] or [1,N], after
++    // DotDecomposer): fuse an element-wise producer of the matrix operand.
++    if (output_shape.dimensions().size() == 2 &&
++        (output_shape.dimensions(0) == 1 || output_shape.dimensions(1) == 1) &&
++        producer->IsElementwise() && producer->operand_count() > 0 &&
++        ShapeUtil::ElementsIn(producer->shape()) >
++            ShapeUtil::ElementsIn(
++                consumer->operand(1 - operand_index)->shape())) {
++      return FusionDecision::Allow();
++    }
+     if (output_shape.dimensions().size() <= 1) {
+       // We fuse in cases where we have a matrix*vector or vector*matrix dot and
+       // fusion can get rid of the larger tensor.  We assume that a naive
