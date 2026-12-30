@@ -180,6 +180,9 @@ public final class HloExports {
         // few tile loops left and whose planes keep their barrier (Quant#planes).
         boolean barriers = !"1".equals(System.getenv("JINFER_NO_SCALE_BARRIERS"));
         ScopedValue.Carrier c = ScopedValue.where(Quant.SCALE_BARRIERS, barriers);
+        // no concatenate in the K-quant decoders only in a package that IREE runs: XLA CPU decodes
+        // much slower without (Quant#CONCAT_FREE)
+        c = c.where(Quant.CONCAT_FREE, !barriers || s.weights() == WeightMode.RAW_FUSED);
         // JINFER_BLOCKED_TILES=1: long tile loops as two nested ones, for a RAW package that only
         // IREE runs (it copies the loop's output every iteration, see Linear#BLOCKED_TILES):
         // Qwen4-35B decode -19 to -30 % on top of JINFER_NO_SCALE_BARRIERS=1, same logits

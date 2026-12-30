@@ -279,7 +279,9 @@ public final class Quant {
         if (lead.length < 2) {
             throw new IllegalArgumentException("planes of [..., out, nb, bytes] only");
         }
-        return ScopedValue.where(SCALE_BARRIERS, true).call(() -> planes(b, f, stored, lead));
+        return ScopedValue.where(SCALE_BARRIERS, true)
+                .where(CONCAT_FREE, true)
+                .call(() -> planes(b, f, stored, lead));
     }
 
     private static Value[] planes(HloBuilder b, Format f, Value stored, long[] lead) {
@@ -380,6 +382,15 @@ public final class Quant {
      * Default true.
      */
     public static final ScopedValue<Boolean> SCALE_BARRIERS = ScopedValue.newInstance();
+
+    /**
+     * Bound to true, for packages that IREE runs, the K-quant decoders have no
+     * stablehlo.concatenate (IREE makes a slow memcpy dispatch of each): the Q6_K qh fields take an
+     * iota shift and the 6-bit scale halves are merged with constant masks. XLA CPU wants the
+     * concatenate: without both, Qwen4-35B decodes 1.4-2x slower there. {@link #planes} always
+     * binds it. Default false.
+     */
+    public static final ScopedValue<Boolean> CONCAT_FREE = ScopedValue.newInstance();
 
     /** Per-block values behind an optimization_barrier, each first gated ({@link #gated}). */
     private static List<Value> perBlock(HloBuilder b, Value gate, Value... values) {
@@ -663,10 +674,10 @@ public final class Quant {
      * <p>Decoded over {@code [L..., nb, h, a, c, 32]} ({@code half} and {@code e} merged,
      * contiguous in ql and qh), the scale broadcast to {@code [.., 2, 16]} and merged likewise, so
      * the innermost loop of a fused decode runs over 32 elements: over 16, LLVM fully unrolls it
-     * before vectorizing and XLA CPU's decode stays scalar. The 2-bit fields of qh are one
-     * broadcast and one shift by an iota {@code 4a + 2c} (no concatenate: on IREE, one dispatch per
-     * field). Qwen4-35B's 512 × 2048 expert on XLA CPU: decode + dot 0.90 → 0.42 ms (with the
-     * concatenate; the iota form is not yet timed on XLA).
+     * before vectorizing and XLA CPU's decode stays scalar. The 2-bit fields of qh each take a
+     * constant shift and are concatenated on the {@code k} axis (a shift by a broadcast {@code 4a +
+     * 2c} is scalar too); {@link #CONCAT_FREE} takes that shift instead, for IREE. Qwen4-35B's 512
+     * × 2048 expert on XLA CPU: decode + dot 0.90 → 0.42 ms.
      */
     private static Value q6_k(HloBuilder b, Value raw, long[] lead, Value gate) {
         long[] es = dims(lead, 2, 2, 2, 2, 16);
@@ -674,15 +685,29 @@ public final class Quant {
         int h = lead.length;
         Value ql = expand(b, b.reshape(u8(b, bytes(b, raw, 0, 128)), dims(lead, 2, 1, 2, 32)), e32);
         Value nib = nibble(b, ql, h + 1);
-        // qh broadcast over (a, c), each element shifted by its own 2k = 4a + 2c: no concatenate of
-        // the four 2-bit fields (IREE made one dispatch per field, each a slow memcpy)
-        Value qh =
-                expand(b, b.reshape(u8(b, bytes(b, raw, 128, 192)), dims(lead, 2, 1, 1, 32)), e32);
-        Value shift =
-                b.add(
-                        b.mul(b.iota(IntegerType.I32, h + 1, e32), i32(b, e32, 4)),
-                        b.mul(b.iota(IntegerType.I32, h + 2, e32), i32(b, e32, 2)));
-        Value hi = b.and(b.shiftRightLogical(qh, shift), i32(b, e32, 3));
+        Value hi;
+        if (CONCAT_FREE.orElse(false)) {
+            // qh broadcast over (a, c), each element shifted by its own 2k = 4a + 2c
+            Value qh =
+                    expand(
+                            b,
+                            b.reshape(u8(b, bytes(b, raw, 128, 192)), dims(lead, 2, 1, 1, 32)),
+                            e32);
+            Value shift =
+                    b.add(
+                            b.mul(b.iota(IntegerType.I32, h + 1, e32), i32(b, e32, 4)),
+                            b.mul(b.iota(IntegerType.I32, h + 2, e32), i32(b, e32, 2)));
+            hi = b.and(b.shiftRightLogical(qh, shift), i32(b, e32, 3));
+        } else {
+            // the four 2-bit fields, each a constant shift, concatenated on the k axis
+            long[] one = dims(lead, 2, 1, 32);
+            Value qh = b.reshape(u8(b, bytes(b, raw, 128, 192)), one);
+            Value[] parts = new Value[4];
+            for (int k = 0; k < 4; k++) {
+                parts[k] = b.and(b.shiftRightLogical(qh, i32(b, one, 2 * k)), i32(b, one, 3));
+            }
+            hi = b.reshape(b.concatenate(h + 1, parts), e32);
+        }
         Value q = b.sub(b.or(nib, b.shiftLeft(hi, i32(b, e32, 4))), i32(b, e32, 32));
         Value d = f16(b, raw, 208, lead);
         Value sc = b.convert(bytes(b, raw, 192, 208), FloatType.F32);
@@ -702,13 +727,12 @@ public final class Quant {
         long[] four = dims(lead, 4);
         Value hiA = b.shiftLeft(b.shiftRightLogical(a, i32(b, four, 6)), i32(b, four, 4));
         Value hiM = b.shiftLeft(b.shiftRightLogical(m, i32(b, four, 6)), i32(b, four, 4));
-        // scales 0..3 are a & 63, 4..7 are (c & 15) | hiA; mins likewise: the two halves are
-        // merged with constant 0/1 masks, not concatenated (no concatenate on the decode path)
+        // scales 0..3 are a & 63, 4..7 are (c & 15) | hiA; mins likewise
         Value sc =
-                halvesMerged(
+                joinHalves(
                         b, lead, b.and(a, i32(b, four, 63)), b.or(b.and(c, i32(b, four, 15)), hiA));
         Value mn =
-                halvesMerged(
+                joinHalves(
                         b,
                         lead,
                         b.and(m, i32(b, four, 63)),
@@ -727,11 +751,14 @@ public final class Quant {
 
     /**
      * {@code [L..., 4]} first half and {@code [L..., 4]} second half, as {@code [L..., 8]} (first
-     * half at 0..3): each half is broadcast to {@code [L..., 2, 4]} and multiplied by a constant
-     * 1/0 (resp. 0/1) mask of shape {@code [2, 1]}, then summed and merged. Exact for small
-     * integers.
+     * half at 0..3): a concatenate, or under {@link #CONCAT_FREE} each half is broadcast to {@code
+     * [L..., 2, 4]} and multiplied by a constant 1/0 (resp. 0/1) mask of shape {@code [2, 1]}, then
+     * summed and merged. Exact for small integers.
      */
-    private static Value halvesMerged(HloBuilder b, long[] lead, Value first, Value second) {
+    private static Value joinHalves(HloBuilder b, long[] lead, Value first, Value second) {
+        if (!CONCAT_FREE.orElse(false)) {
+            return b.concatenate(lead.length, first, second);
+        }
         long[] two = dims(lead, 2, 4);
         long[] map = new long[lead.length + 1];
         long[] maskMap = {lead.length, lead.length + 1};

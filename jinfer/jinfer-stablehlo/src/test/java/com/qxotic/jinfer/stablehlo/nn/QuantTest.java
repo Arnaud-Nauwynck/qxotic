@@ -162,16 +162,28 @@ public class QuantTest {
         }
     }
 
-    /** The qh bit fields are one broadcast and one iota shift: IREE makes a dispatch per concat. */
-    @org.junit.jupiter.api.Test
-    void q6kDecodeHasNoConcatenate() {
+    /**
+     * The K-quant decoders concatenate for XLA CPU, which decodes slower without, and do not under
+     * {@link Quant#CONCAT_FREE}: IREE makes a dispatch per concatenate.
+     */
+    @ParameterizedTest
+    @EnumSource(
+            value = Quant.Format.class,
+            names = {"Q4_K", "Q5_K", "Q6_K"})
+    void kQuantDecodeConcatenatesUnlessConcatFree(Quant.Format f) {
+        org.junit.jupiter.api.Assertions.assertTrue(
+                decodeText(f).contains("stablehlo.concatenate"), f + " XLA form");
+        String free = ScopedValue.where(Quant.CONCAT_FREE, true).call(() -> decodeText(f));
+        org.junit.jupiter.api.Assertions.assertFalse(
+                free.contains("stablehlo.concatenate"), f + " IREE form concatenates");
+    }
+
+    private static String decodeText(Quant.Format f) {
         HloModule m = new HloModule();
         HloFunction fn = m.function("main");
-        TensorType st = Quant.storage(Quant.Format.Q6_K, new long[] {2, 3, 256});
-        fn.returns(Quant.dequant(fn.body(), Quant.Format.Q6_K, fn.arg("w", st)));
-        String text = com.qxotic.jota.stablehlo.text.MlirPrinter.print(m.build());
-        org.junit.jupiter.api.Assertions.assertFalse(
-                text.contains("stablehlo.concatenate"), "Q6_K decode concatenates");
+        TensorType st = Quant.storage(f, new long[] {2, 3, 256});
+        fn.returns(Quant.dequant(fn.body(), f, fn.arg("w", st)));
+        return com.qxotic.jota.stablehlo.text.MlirPrinter.print(m.build());
     }
 
     @ParameterizedTest
