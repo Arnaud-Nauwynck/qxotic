@@ -236,102 +236,103 @@ public final class JinferBench {
                                         checkWarmup));
 
         if (runThroughput) {
-        List<Row> rows = new ArrayList<>();
-        List<CapRow> caps = new ArrayList<>();
-        for (String path : models) {
-            System.err.printf("loading %s ...%n", path);
-            long loadStart = System.nanoTime();
-            BenchModel<?> bench = BenchModel.open(Path.of(path), companions);
-            double loadMs = (System.nanoTime() - loadStart) / 1e6;
-            String name = name(path);
-            Map<String, Object> backend = backendDescription(bench.loaded.model());
-            System.err.printf("  backend: %s %s%n", backend.get("id"), backend);
-            if (expectBackend != null && !expectBackend.equals(backend.get("id"))) {
-                System.err.printf(
-                        "jinfer-bench: %s ran on %s, not on the expected %s%n",
-                        name, backend.get("id"), expectBackend);
-                System.exit(3);
-            }
-            int firstRow = rows.size();
-            CapRow cap = null;
-            String suffix = depth == 0 ? "" : "@d" + depth;
-            if (bench.decision)
-                System.err.printf(
-                        "  %s is a decision model: it reads a whole prompt into an empty state, so"
-                                + " only pp at depth 0 runs%n",
-                        name);
-            if (p > 0 && !(bench.decision && depth > 0))
-                rows.add(
-                        measure(
-                                bench,
-                                name,
-                                threads,
-                                "pp" + p + suffix,
-                                p,
-                                true,
-                                depth,
-                                ctx != 0 ? ctx : Math.addExact(depth, p),
-                                warmup,
-                                reps,
-                                noWarmup));
-            if (n > 0 && !bench.decision)
-                rows.add(
-                        measure(
-                                bench,
-                                name,
-                                threads,
-                                "tg" + n + suffix,
-                                n,
-                                false,
-                                depth,
-                                ctx != 0 ? ctx : Math.addExact(depth, n),
-                                warmup,
-                                reps,
-                                noWarmup));
-            Map<String, Object> check = null;
-            if (checkSteps > 0 && !bench.decision) {
-                try {
-                    check = check(bench, checkSteps, checkWarmup);
-                } catch (RuntimeException failed) {
-                    System.err.printf("  check failed: %s%n", failed);
-                    check = Map.of("error", String.valueOf(failed));
+            List<Row> rows = new ArrayList<>();
+            List<CapRow> caps = new ArrayList<>();
+            for (String path : models) {
+                System.err.printf("loading %s ...%n", path);
+                long loadStart = System.nanoTime();
+                BenchModel<?> bench = BenchModel.open(Path.of(path), companions);
+                double loadMs = (System.nanoTime() - loadStart) / 1e6;
+                String name = name(path);
+                Map<String, Object> backend = backendDescription(bench.loaded.model());
+                System.err.printf("  backend: %s %s%n", backend.get("id"), backend);
+                if (expectBackend != null && !expectBackend.equals(backend.get("id"))) {
+                    System.err.printf(
+                            "jinfer-bench: %s ran on %s, not on the expected %s%n",
+                            name, backend.get("id"), expectBackend);
+                    System.exit(3);
                 }
-            }
-            if (runCapabilities && !bench.decision) {
-                try {
-                    cap =
-                            capabilities(
+                int firstRow = rows.size();
+                CapRow cap = null;
+                String suffix = depth == 0 ? "" : "@d" + depth;
+                if (bench.decision)
+                    System.err.printf(
+                            "  %s is a decision model: it reads a whole prompt into an empty state,"
+                                    + " so only pp at depth 0 runs%n",
+                            name);
+                if (p > 0 && !(bench.decision && depth > 0))
+                    rows.add(
+                            measure(
                                     bench,
                                     name,
-                                    p > 0 ? p : 512,
-                                    Math.max(n, 16),
-                                    media,
-                                    capWarmup,
-                                    capReps);
-                } catch (RuntimeException failed) {
-                    // the throughput rows stand; the report says why this pass is missing (e.g. a
-                    // StableHLO program exported with a context below the engine's)
-                    System.err.printf("  capabilities failed: %s%n", failed);
-                    cap = failedCapabilities(name, failed);
+                                    threads,
+                                    "pp" + p + suffix,
+                                    p,
+                                    true,
+                                    depth,
+                                    ctx != 0 ? ctx : Math.addExact(depth, p),
+                                    warmup,
+                                    reps,
+                                    noWarmup));
+                if (n > 0 && !bench.decision)
+                    rows.add(
+                            measure(
+                                    bench,
+                                    name,
+                                    threads,
+                                    "tg" + n + suffix,
+                                    n,
+                                    false,
+                                    depth,
+                                    ctx != 0 ? ctx : Math.addExact(depth, n),
+                                    warmup,
+                                    reps,
+                                    noWarmup));
+                Map<String, Object> check = null;
+                if (checkSteps > 0 && !bench.decision) {
+                    try {
+                        check = check(bench, checkSteps, checkWarmup);
+                    } catch (RuntimeException failed) {
+                        System.err.printf("  check failed: %s%n", failed);
+                        check = Map.of("error", String.valueOf(failed));
+                    }
                 }
-                caps.add(cap);
+                if (runCapabilities && !bench.decision) {
+                    try {
+                        cap =
+                                capabilities(
+                                        bench,
+                                        name,
+                                        p > 0 ? p : 512,
+                                        Math.max(n, 16),
+                                        media,
+                                        capWarmup,
+                                        capReps);
+                    } catch (RuntimeException failed) {
+                        // the throughput rows stand; the report says why this pass is missing (e.g.
+                        // a
+                        // StableHLO program exported with a context below the engine's)
+                        System.err.printf("  capabilities failed: %s%n", failed);
+                        cap = failedCapabilities(name, failed);
+                    }
+                    caps.add(cap);
+                }
+                if (report != null) {
+                    report.addModel(
+                            modelJson(
+                                    Path.of(path),
+                                    name,
+                                    bench,
+                                    loadMs,
+                                    backend,
+                                    rows.subList(firstRow, rows.size()),
+                                    cap,
+                                    check));
+                    report.write(json);
+                }
             }
-            if (report != null) {
-                report.addModel(
-                        modelJson(
-                                Path.of(path),
-                                name,
-                                bench,
-                                loadMs,
-                                backend,
-                                rows.subList(firstRow, rows.size()),
-                                cap,
-                                check));
-                report.write(json);
-            }
-        }
-        printTable(rows);
-        if (!caps.isEmpty()) printCaps(caps);
+            printTable(rows);
+            if (!caps.isEmpty()) printCaps(caps);
         }
 
         if (qualityRef != null) {
